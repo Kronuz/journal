@@ -891,11 +891,11 @@ void staged_commit() {
 	{
 		Node node(disk);
 		stage_close(node, group);
-		check(node.host->closing(group) && node.host->status(group) == j::GroupStatus::stored && node.host->entry(group)->state == j::GroupState::open, "a staged close leaves the entry open");
+		check(node.host->staged_close(group) && node.host->status(group) == j::GroupStatus::stored && node.host->entry(group)->state == j::GroupState::open, "a staged close leaves the entry open");
 		check(node.turns(group).holds(group), "and the log holds the group");
 		check(node.host->commit_closes() == 1, "commit_closes closes the staged group");
 		const auto entry = node.host->entry(group);
-		check(node.host->status(group) == j::GroupStatus::closed && entry->manifest.find(hard(2)) != std::string::npos && !node.host->closing(group), "into the table, with its closed hard state");
+		check(node.host->status(group) == j::GroupStatus::closed && entry->manifest.find(hard(2)) != std::string::npos && !node.host->staged_close(group), "into the table, with its closed hard state");
 		check(!node.turns(group).holds(group), "and the log forgets it");
 	}
 	Node node(disk);
@@ -914,7 +914,7 @@ void staged_reopen() {
 		stage_close(node, group);
 		node.store(group);
 		const auto& state = node.recovered[group];
-		check(!node.host->closing(group), "the new Store's hold withdraws the staged close");
+		check(!node.host->staged_close(group), "the new Store's hold withdraws the staged close");
 		check(state.bundle == hard(1) && state.batches == std::vector<std::string>{hard(2)} && state.closed.empty(), "the group continues from its log");
 		node.append(group, "after");
 		check(node.host->commit_closes() == 0 && node.host->status(group) == j::GroupStatus::stored, "commit_closes leaves the reopened group open");
@@ -933,7 +933,7 @@ void staged_park() {
 	Node node(disk);
 	node.checkpoint(group, hard(1));
 	node.store(group).close(hard(1), j::Close::deferred); node.stores.erase(group);
-	check(node.host->park(node.host->loop(group)) == 0 && node.host->closing(group), "park skips the staged group");
+	check(node.host->park(node.host->loop(group)) == 0 && node.host->staged_close(group), "park skips the staged group");
 	check(node.host->status(group) == j::GroupStatus::stored, "which stays open");
 	check(node.host->commit_closes() == 1, "commit_closes closes it");
 	const auto entry = node.host->entry(group);
@@ -950,7 +950,7 @@ void staged_slot_commit() {
 			Node node(disk);
 			stage_close(node, group);
 			node.checkpoint(neighbor, "other");
-			check(node.host->entry(group)->state == j::GroupState::open && node.host->closing(group), "the slot's commit keeps the staged entry open and staged");
+			check(node.host->entry(group)->state == j::GroupState::open && node.host->staged_close(group), "the slot's commit keeps the staged entry open and staged");
 			if (commit) { check(node.host->commit_closes() == 1, "commit_closes closes it after the slot's commit"); }
 		}
 		if (!commit) { disk.crash(0, sector_cut); }
@@ -993,7 +993,7 @@ void staged_delete() {
 		Node node(disk);
 		stage_close(node, group);
 		node.host->delete_group(group);
-		check(!node.host->closing(group) && node.host->status(group) == j::GroupStatus::none, "the delete withdraws the staged close");
+		check(!node.host->staged_close(group) && node.host->status(group) == j::GroupStatus::none, "the delete withdraws the staged close");
 		check(node.host->commit_closes() == 0 && node.host->status(group) == j::GroupStatus::none, "commit_closes takes nothing");
 	}
 	Node node(disk);
@@ -1042,7 +1042,7 @@ void staged_failed() {
 		check(threw && !node.io->full, "commit_closes's table write fails");
 		for (auto id : {group, other}) {
 			const auto entry = node.host->entry(id);
-			check(entry->state == j::GroupState::open && entry->in_doubt && !node.host->closing(id), "each staged group is open, in doubt, and no longer staged");
+			check(entry->state == j::GroupState::open && entry->in_doubt && !node.host->staged_close(id), "each staged group is open, in doubt, and no longer staged");
 			bool refused = false;
 			try { node.store(id); } catch (const std::system_error& error) { refused = error.code() == std::errc::io_error; }
 			node.stores.erase(id);

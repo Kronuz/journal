@@ -317,7 +317,7 @@ public:
 		return closing.size();
 	}
 	// Whether the group's close is staged for commit_closes. On the group's loop.
-	bool closing(std::uint64_t group) const { return closes_[loop(group)].contains(group); }
+	bool staged_close(std::uint64_t group) const { return closes_[loop(group)].contains(group); }
 	// Deletes a closed or released group (open, no Store holding it) so its next create_group
 	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
 	// forgets it, then its artifacts go. A power cut keeps all of it or none; an open finishes a
