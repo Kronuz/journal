@@ -297,18 +297,22 @@ public:
 	void delete_group(std::uint64_t group) {
 		const auto found = entry(group);
 		auto& turns = driver_of(group);
-		const bool released = found && found->state == GroupState::open && !found->in_doubt && !turns.lost(group);
+		const bool released = found && found->state == GroupState::open && !turns.lost(group);
 		if (!found || (found->state != GroupState::closed && !released)) { throw std::logic_error("only a closed or released group is deleted"); }
-		if (holding(group)) { throw std::system_error(EWOULDBLOCK, std::generic_category(), "a Store holds the group"); }
-		if (turns.staged(group)) { throw std::logic_error("the group has records staged or in flight"); }
+		// A failed turn's records may be durable past sequence(): only the next open reads them.
+		if (found->in_doubt || turns.failed()) { throw std::system_error(EIO, std::generic_category(), "the group is in doubt or its loop failed: it is deleted once the host reopens"); }
+		if (holding(group) || turns.staged(group)) { throw std::system_error(EWOULDBLOCK, std::generic_category(), "a Store holds the group or its records are unsettled"); }
 		load(group);
-		auto deleted = shards_[host_detail::slot(group)].at(group);
+		auto& shard = shards_[host_detail::slot(group)];
+		auto deleted = shard.at(group);
 		deleted.base = std::max({deleted.base, deleted.bound, turns.sequence(group)});  // past its last record in the log
 		deleted.state = GroupState::deleted; deleted.manifest = {}; deleted.bound = 0;
-		update(group, [&](GroupEntry& entry) { entry = deleted; });
+		// The rename may be in the namespace: nothing holds the group until the host reopens.
+		try { update(group, [&](GroupEntry& entry) { entry = deleted; }); }
+		catch (...) { shard.at(group).in_doubt = true; throw; }
 		turns.forget(group, deleted.base + 1); opened_[loop(group)].erase(group);
 		if (deleted.mark == deleted.high) { return; }
-		auto& entry = shards_[host_detail::slot(group)].emplace(group, std::move(deleted)).first->second;
+		auto& entry = shard.emplace(group, std::move(deleted)).first->second;
 		if (remove_artifacts(group, entry)) { io_->sync_directory(); }
 		update(group, [](GroupEntry&) {});
 	}

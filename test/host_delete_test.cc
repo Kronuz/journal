@@ -24,8 +24,8 @@
 // reopens empty and accepts writes while its neighbors keep every acknowledged record; its old
 // records never come back, across reopens, later commits of its slot and a re-partition; a power
 // cut at every step of the delete, and of the open that finishes one, keeps the whole group or
-// none of it; a held group, one with records staged or in flight, or one neither closed nor
-// released is refused, changing nothing; and the group's own loop thread deletes it right after
+// none of it; a held group, one with records staged or in flight, one neither closed nor released,
+// one in doubt after a failed commit, or one on a failed driver is refused, changing nothing; and the group's own loop thread deletes it right after
 // closing or releasing it, with no handoff. `host_delete_test [case]`.
 #undef NDEBUG  // the range table's owner check (docs/mechanisms/host-ranges.md) runs in every build
 #include "faultlab/faultfs.h"
@@ -284,36 +284,40 @@ void reopen_empty() {
 	for (auto how : releases) { released_empty(how); }
 }
 
-// A1. A deleted group stays deleted: a reopen while the log still holds its old records, a later
-// commit of its slot (a create of a slot mate), a reopen after it, and a re-partition all keep it
-// at none; then it is created on the re-partitioned host and keeps its new records.
-void stays_deleted() {
+// A1. A deleted group, closed or released with batches after its last checkpoint, stays deleted:
+// a reopen while the log still holds its old records, a later commit of its slot (a create of a
+// slot mate), a reopen after it, and a re-partition all keep it at none and carry none of its
+// records; then it is created on the re-partitioned host and keeps its new records.
+void stays_deleted(bool released) {
 	fl::filesystem disk;
 	const auto ids = slot_mates(1, 2);
 	const auto a = ids[0], e = ids[1];
+	const std::string at = released ? " (released)" : " (closed)";
 	{
 		Node node(disk);
-		node[a].checkpoint("a-old"); node[a].append("a-1"); node[a].checkpoint("a-old-2"); node[a].close();
+		node[a].checkpoint("a-old"); node[a].append("a-1"); node[a].checkpoint("a-old-2");
+		if (released) { node[a].append("a-2"); node[a].store.reset(); } else { node[a].close(); }
 		node.host->delete_group(a);
 	}
 	{
 		Node node(disk);
-		check(node.status(a) == j::GroupStatus::none && !node[a].turns().has_group(a), "a reopen with the old records still in the log keeps the group deleted");
+		check(node.status(a) == j::GroupStatus::none && !node[a].turns().has_group(a), "a reopen with the old records still in the log keeps the group deleted" + at);
 		node[e].checkpoint("e-state");  // a create of a slot mate commits the slot's shard
 	}
 	{
 		Node node(disk);
-		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "a later commit of its slot keeps the deleted entry");
-		check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint");
+		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "a later commit of its slot keeps the deleted entry" + at);
+		check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint" + at);
 	}
 	{
 		Node node(disk, 3);
-		check(node.status(a) == j::GroupStatus::none, "a re-partition keeps the group deleted");
+		check(node.status(a) == j::GroupStatus::none && !node[a].turns().has_group(a), "a re-partition keeps the group deleted and carries none of its records" + at);
 		node[a].append("fresh-1"); node[a].append("fresh-2");
 	}
 	Node node(disk, 3);
-	check(node.recover(a) == State{"", {"fresh-1", "fresh-2"}}, "the group created after the re-partition keeps its records: " + show(node.recover(a)));
-	check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint after the re-partition");
+	const auto got = node.recover(a);
+	check(got == State{"", {"fresh-1", "fresh-2"}}, "the group created after the re-partition keeps its records: " + show(got) + at);
+	check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint after the re-partition" + at);
 }
 
 // The base disk of the crash cases: a closed with two checkpoints' artifacts, or released with a
@@ -457,9 +461,101 @@ void crash_finish() {
 	}
 }
 
-// A3. Deleting a group a Store holds (open, or closed under a pin), a released one with a record
-// staged or in flight, one the host does not hold, or a deleted one is refused with its named
-// error and changes nothing. The record staged at the refusals stays the released group's.
+// A3. A delete's first commit fails at the directory sync after its rename, so the shard file may
+// say deleted while memory holds the group as it was: the group is in doubt, a hold and a second
+// delete fail with EIO, and a clean restart finds it whole or gone, never lost; gone, it is
+// created again empty.
+void failed_commit(bool released) {
+	fl::filesystem disk;
+	const std::uint64_t a = 1;
+	const std::string at = released ? " (released)" : " (closed)";
+	const State whole = released ? State{"a-state", {"a-1"}} : State{"a-state-2", {}};
+	auto eio = [](const std::system_error& error) { return error.code() == std::error_code(EIO, std::generic_category()); };
+	{
+		Node node(disk);
+		node[a].checkpoint("a-state"); node[a].append("a-1");
+		if (released) { node[a].store.reset(); } else { node[a].checkpoint("a-state-2"); node[a].close(); }
+		disk.add_fault(fl::fault{fl::op::sync_directory, 1, EIO, false});
+		bool threw = false;
+		try { node.host->delete_group(a); } catch (const std::exception&) { threw = true; }
+		disk.clear_faults();
+		check(threw, "the delete's failed commit throws" + at);
+		const auto entry = node.host->entry(a);
+		check(entry && entry->in_doubt, "the group is in doubt after the failed commit" + at);
+		bool held = true, deleted = true;
+		try { auto pin = node.host->hold(a); } catch (const std::system_error& error) { held = !eio(error); }
+		try { node.host->delete_group(a); } catch (const std::system_error& error) { deleted = !eio(error); }
+		check(!held && !deleted, "a hold and a second delete of a group in doubt fail with EIO" + at);
+	}
+	bool gone = false;
+	{
+		Node node(disk);
+		const auto status = node.status(a);
+		if (status == j::GroupStatus::none) {
+			gone = true;
+			check(node.host->entry(a)->state == j::GroupState::deleted && node.files(a).empty(), "a gone group's entry is deleted with no artifact" + at);
+			node[a].append("fresh");
+		} else {
+			State got;
+			try { got = node.recover(a); } catch (const std::exception& error) { got.bundle = std::string("recover failed: ") + error.what(); }
+			check(status == (released ? j::GroupStatus::stored : j::GroupStatus::closed) && got == whole, "a clean restart finds the group whole or gone, never lost: status " + std::to_string(static_cast<int>(status)) + ", " + show(got) + at);
+		}
+	}
+	if (gone) {
+		Node node(disk);
+		const auto got = node.recover(a);
+		check(got == State{"", {"fresh"}}, "the group created again recovers only its own records: " + show(got) + at);
+	}
+}
+
+// A3. A released group's last turn fails at its barrier after its bytes are durable, so its loop's
+// driver fails and the turn's record may be past sequence(): the delete is refused with EIO and
+// changes nothing. The reopened host keeps the group with its acknowledged records, deletes it,
+// and creates it again empty.
+void failed_turn() {
+	fl::filesystem disk;
+	const std::uint64_t a = 1;
+	{
+		Node node(disk);
+		node[a].checkpoint("a-state"); node[a].append("a-1");
+		disk.add_fault(fl::fault{fl::op::sync, 1, EIO, true});
+		bool failed = false;
+		try { node[a].append("a-failed"); } catch (const std::exception&) { failed = true; }
+		disk.clear_faults();
+		check(failed && node[a].turns().failed(), "the append's barrier fails its loop's driver");
+		node[a].store.reset();
+		check(!node.host->holding(a) && !node[a].turns().staged(a), "the group is released with nothing staged");
+		const auto before = disk.mutations();
+		bool refused = false;
+		try { node.host->delete_group(a); } catch (const std::system_error& error) { refused = error.code() == std::error_code(EIO, std::generic_category()); }
+		check(refused && disk.mutations() == before, "the delete on a failed driver is refused with EIO and changes nothing");
+		node.groups.clear();
+	}
+	{
+		Node node(disk);
+		const auto status = node.status(a);
+		State got;
+		try { got = node.recover(a); } catch (const std::exception& error) { got.bundle = std::string("recover failed: ") + error.what(); }
+		check(status == j::GroupStatus::stored && (got == State{"a-state", {"a-1"}} || got == State{"a-state", {"a-1", "a-failed"}}),
+			"the reopened host keeps the group: status " + std::to_string(static_cast<int>(status)) + ", " + show(got));
+		node[a].store.reset();
+		node.host->delete_group(a);
+		check(node.status(a) == j::GroupStatus::none, "the reopened host deletes it");
+	}
+	{
+		Node node(disk);
+		check(node.status(a) == j::GroupStatus::none && !node[a].turns().has_group(a), "a reopen recovers none of its records, the failed turn's included");
+		node[a].append("fresh");
+	}
+	Node node(disk);
+	const auto got = node.recover(a);
+	check(got == State{"", {"fresh"}}, "the group created again recovers only its own records: " + show(got));
+}
+
+// A3. Deleting a group a Store holds (open, or closed under a pin) or a released one with a record
+// staged or in flight is refused with EWOULDBLOCK, one the host does not hold or a deleted one
+// with logic_error, and each changes nothing. The record staged at the refusals stays the released
+// group's. A failed commit and a failed driver are refused with EIO until the host reopens.
 void refused() {
 	fl::filesystem disk;
 	Node node(disk);
@@ -483,9 +579,9 @@ void refused() {
 	check(!node.host->holding(a) && node.status(a) == j::GroupStatus::stored, "group a is released");
 	auto& turns = node[a].turns();
 	turns.stage(j::TurnRecord{a, turns.sequence(a) + 1, j::TurnRecordKind::Batch, "a-2"});
-	refuses(a, logic, "a released group with a record staged");
+	refuses(a, busy, "a released group with a record staged");
 	const auto& write = turns.begin();
-	refuses(a, logic, "a released group with a record in flight");
+	refuses(a, busy, "a released group with a record in flight");
 	check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the turn writes");
 	turns.log().flush(write); turns.completed();
 	refuses(99, logic, "a group the host does not hold");
@@ -498,6 +594,8 @@ void refused() {
 	node.host->delete_group(b);
 	refuses(b, logic, "a deleted group");
 	check(node.recover(a) == State{"a-state", {"a-1", "a-2"}}, "the released group keeps its records, the one in flight at the refusal included");
+	failed_commit(false); failed_commit(true);
+	failed_turn();
 }
 
 // Whether `run` aborts, run in a forked child (this process must hold no other thread), its
@@ -553,7 +651,7 @@ void loop_thread() {
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases{
-		{"reopen_empty", reopen_empty}, {"stays_deleted", stays_deleted}, {"crash", crash}, {"crash_finish", crash_finish}, {"refused", refused}, {"loop_thread", loop_thread}};
+		{"reopen_empty", reopen_empty}, {"stays_deleted", [] { stays_deleted(false); stays_deleted(true); }}, {"crash", crash}, {"crash_finish", crash_finish}, {"refused", refused}, {"loop_thread", loop_thread}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

@@ -14,9 +14,11 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   records stay in the turn log after its last checkpoint (consensus's `Driver::leave`). The
   deleted entry's floor passes its last record, so recovery supersedes them, and the log forgets
   the group; the crash contract is unchanged, the whole group or none
-  ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md)). A group a Store holds is
-  refused with `EWOULDBLOCK` whether open or closed (an open held one was `std::logic_error`), and
-  one with records staged or in flight with `std::logic_error`.
+  ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md)). A group a Store holds, or
+  one with records staged or in flight, is refused with `EWOULDBLOCK`, a transient refusal to
+  retry (an open held one was `std::logic_error`). A group in doubt, or one whose loop's turn
+  driver failed, is refused with `EIO` until the host reopens; a delete whose first commit fails
+  leaves the group in doubt, as a failed close does.
 
 ## 2026-11-24
 

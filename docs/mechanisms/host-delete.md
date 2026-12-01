@@ -142,8 +142,9 @@ group's open entry and its log positions leave memory with the delete.
   group is closed, then released with batches after its last checkpoint in each of the three
   ways: its floor is its last record, the log forgets it, a view of it lists nothing, and a
   recover in the same session or after a reopen reads only the new incarnation.
-- `stays_deleted`: the group stays deleted across a reopen, a later commit of its slot, and a
-  re-partition, and is created again after it.
+- `stays_deleted`: the group, closed or released, stays deleted across a reopen, a later commit
+  of its slot, and a re-partition, which carries none of its records, and is created again after
+  it.
 - `crash`: for a closed group and a released one each way, a power cut after every mutation of
   the delete, under four crash draws each, leaves the whole group or none of it, and both occur;
   a group gone is created again with only its own records, and its slot mates stay intact.
@@ -152,7 +153,11 @@ group's open entry and its log positions leave memory with the delete.
   group gone.
 - `refused`: a held open group, a released one with a record staged and then in flight, an
   unknown one, a deleted one, and a closed one with a live hold are refused with their errors
-  and change nothing on disk; the record in flight at the refusal stays the group's.
+  and change nothing on disk; the record in flight at the refusal stays the group's. A first
+  commit failing at its directory sync leaves a closed or released group in doubt (`hold()` and
+  a second delete fail with `EIO`), and a clean restart finds it whole or gone, never lost. A
+  released group on a failed driver is refused with `EIO`; the reopened host keeps it, deletes it,
+  and creates it again empty.
 - `loop_thread`: two loops' threads each create, write, close or release, and at once delete
   their group, three times, with no handoff and the range table's owner check on; a delete from
   a thread that does not own the loop aborts on that check.
