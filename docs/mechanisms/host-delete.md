@@ -121,7 +121,8 @@ nothing once the first commit publishes its range (a deleted entry publishes `[h
 
 Two shard commits (each one 4 KiB-bounded write, one file sync, one directory sync), one probe and
 unlink per serial in `[mark, high)`, and one more directory sync. On disk the deleted entry takes
-45 bytes of its shard, less than the closed entry it replaces; in memory, nothing.
+45 bytes of its shard, less than the closed entry it replaces; in memory, nothing: a released
+group's open entry and its log positions leave memory with the delete.
 
 ## Tests
 
@@ -129,18 +130,24 @@ unlink per serial in `[mark, high)`, and one more directory sync. On disk the de
 
 - `reopen_empty`: a deleted group reopens empty as its second incarnation, writes past its floor,
   and keeps what it writes across a reopen while the log still holds the old records; an open
-  slot mate, a closed slot mate and a group of another slot keep every acknowledged record.
+  slot mate, a closed slot mate and a group of another slot keep every acknowledged record. The
+  group is closed, then released with batches after its last checkpoint in each of the three
+  ways: its floor is its last record, the log forgets it, a view of it lists nothing, and a
+  recover in the same session or after a reopen reads only the new incarnation.
 - `stays_deleted`: the group stays deleted across a reopen, a later commit of its slot, and a
   re-partition, and is created again after it.
-- `crash`: a power cut after every mutation of the delete, under four crash draws each, leaves
-  the whole group or none of it, and both occur; its slot mates stay intact.
-- `crash_finish`: from every cut that leaves a recorded delete with artifacts on disk, a power cut
-  after every mutation of the open that finishes it leaves the group gone.
-- `refused`: an open group (held or released), an unknown one, a deleted one, and a closed one
-  with a live hold are refused with their errors and change nothing on disk.
-- `loop_thread`: two loops' threads each create, write, close and at once delete their group,
-  three times, with no handoff and the range table's owner check on; a delete from a thread that
-  does not own the loop aborts on that check.
+- `crash`: for a closed group and a released one each way, a power cut after every mutation of
+  the delete, under four crash draws each, leaves the whole group or none of it, and both occur;
+  a group gone is created again with only its own records, and its slot mates stay intact.
+- `crash_finish`: for each of those kinds, from every cut that leaves a recorded delete with
+  artifacts on disk, a power cut after every mutation of the open that finishes it leaves the
+  group gone.
+- `refused`: a held open group, a released one with a record staged and then in flight, an
+  unknown one, a deleted one, and a closed one with a live hold are refused with their errors
+  and change nothing on disk; the record in flight at the refusal stays the group's.
+- `loop_thread`: two loops' threads each create, write, close or release, and at once delete
+  their group, three times, with no handoff and the range table's owner check on; a delete from
+  a thread that does not own the loop aborts on that check.
 
 ## Limits
 

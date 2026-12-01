@@ -290,21 +290,29 @@ public:
 		std::vector<TurnRecord> closing{{group, sequence, TurnRecordKind::Checkpoint, std::move(manifest)}};
 		close_into_table(closing);
 	}
-	// Deletes a closed group no Store holds, so its next create_group starts it empty
-	// (docs/mechanisms/host-delete.md). Its entry commits deleted first, without the checkpoint
-	// record and keeping the floor that supersedes its records in the log; then its artifacts go
-	// and a second commit moves its mark past them. A power cut keeps the whole closed group or
-	// none of it: an open finishes a recorded delete. Refused with std::logic_error unless the
-	// group is closed, and with std::system_error(EWOULDBLOCK) while a hold of it is live; the
-	// first commit's failure leaves it closed, a later one deleted, whose rest the next open or
-	// create removes. Synchronous, on the group's loop, right after close_group with no handoff.
+	// Deletes a closed or released group (its entry open, no Store holding it), so its next
+	// create_group starts it empty (docs/mechanisms/host-delete.md). Its entry commits deleted
+	// first, with no checkpoint record and a floor past every record of it in the log, which the
+	// log then forgets; then its artifacts go and a second commit moves its mark past them. A
+	// power cut keeps the whole group or none of it: an open finishes a recorded delete. Refused,
+	// changing nothing, with std::logic_error unless the group is closed or released or while
+	// records of it are staged or in flight, and with std::system_error(EWOULDBLOCK) while a hold
+	// of it is live. The first commit's failure leaves the group as it was, a later one deleted,
+	// whose rest the next open or create removes. Synchronous, on the group's loop, right after
+	// close_group or the release with no handoff.
 	void delete_group(std::uint64_t group) {
-		if (status(group) != GroupStatus::closed) { throw std::logic_error("only a closed group is deleted"); }
+		const auto found = entry(group);
+		auto& turns = driver_of(group);
+		const bool released = found && found->state == GroupState::open && !found->in_doubt && !turns.lost(group);
+		if (!found || (found->state != GroupState::closed && !released)) { throw std::logic_error("only a closed or released group is deleted"); }
 		if (holding(group)) { throw std::system_error(EWOULDBLOCK, std::generic_category(), "a Store holds the group"); }
+		if (turns.staged(group)) { throw std::logic_error("the group has records staged or in flight"); }
 		load(group);
 		auto deleted = shards_[host_detail::slot(group)].at(group);
-		deleted.state = GroupState::deleted; deleted.manifest = {};
+		deleted.base = std::max({deleted.base, deleted.bound, turns.sequence(group)});  // past its last record in the log
+		deleted.state = GroupState::deleted; deleted.manifest = {}; deleted.bound = 0;
 		update(group, [&](GroupEntry& entry) { entry = deleted; });
+		turns.forget(group, deleted.base + 1); opened_[loop(group)].erase(group);
 		if (deleted.mark == deleted.high) { return; }
 		auto& entry = shards_[host_detail::slot(group)].emplace(group, std::move(deleted)).first->second;
 		if (remove_artifacts(group, entry)) { io_->sync_directory(); }
@@ -535,7 +543,11 @@ private:
 	void publish(std::uint64_t group, const GroupEntry& entry) {
 		if (ranges_.empty()) { return; }  // the open's commits: no view exists yet
 		for (auto [at, last] = owned_ranges(group).table.equal_range(group); at != last; ++at) {
-			if (auto range = at->second.lock()) { std::lock_guard hold(range->mutex); range->incarnation = entry.incarnation; range->mark = entry.mark; range->high = entry.high; }
+			if (auto range = at->second.lock()) {
+				std::lock_guard hold(range->mutex);
+				range->incarnation = entry.incarnation; range->high = entry.high;
+				range->mark = entry.state == GroupState::deleted ? entry.high : entry.mark;  // a deleted group's views list nothing
+			}
 		}
 	}
 	// The group's loop's range table. Debug builds check that the calling thread is the loop's: the

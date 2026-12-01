@@ -20,12 +20,13 @@
  * THE SOFTWARE.
  */
 
-// Host::delete_group (docs/mechanisms/host-delete.md): a deleted group reopens empty and accepts
-// writes while its neighbors keep every acknowledged record; its old records never come back,
-// across reopens, later commits of its slot and a re-partition; a power cut at every step of the
-// delete, and of the open that finishes one, keeps the whole closed group or none of it; an open
-// group, a held one or one that is not closed is refused, changing nothing; and the group's own
-// loop thread deletes it right after closing it, with no handoff. `host_delete_test [case]`.
+// Host::delete_group (docs/mechanisms/host-delete.md): a deleted group, closed or released,
+// reopens empty and accepts writes while its neighbors keep every acknowledged record; its old
+// records never come back, across reopens, later commits of its slot and a re-partition; a power
+// cut at every step of the delete, and of the open that finishes one, keeps the whole group or
+// none of it; a held group, one with records staged or in flight, or one neither closed nor
+// released is refused, changing nothing; and the group's own loop thread deletes it right after
+// closing or releasing it, with no handoff. `host_delete_test [case]`.
 #undef NDEBUG  // the range table's owner check (docs/mechanisms/host-ranges.md) runs in every build
 #include "faultlab/faultfs.h"
 #include "journal/store.h"
@@ -147,7 +148,7 @@ std::vector<std::uint64_t> slot_mates(std::uint64_t group, std::size_t count) {
 // the next create starts it empty, as its second incarnation, writes after its old records' floor
 // and keeps what it writes across a reopen while the log still holds the old records. b, c and d
 // keep every acknowledged record.
-void reopen_empty() {
+void closed_empty() {
 	fl::filesystem disk;
 	const auto ids = slot_mates(1, 3);
 	const auto a = ids[0], b = ids[1], c = ids[2];
@@ -189,6 +190,100 @@ void reopen_empty() {
 	check(node[a].turns().sequence(a) > floor + 1, "the new incarnation accepts writes after the reopen");
 }
 
+// How a released group's Store ended before its delete: in this session with the loop's settle
+// still to run (consensus's Driver::leave) or run (its records evicted), or before the host's open,
+// which recovered its records and no Store held them since.
+enum class Release { unsettled, settled, at_open };
+const Release releases[] = {Release::unsettled, Release::settled, Release::at_open};
+std::string named(Release how) { return how == Release::unsettled ? "unsettled" : how == Release::settled ? "settled" : "at open"; }
+// Ends group a's Store as `how` says, on a host that recovered it at its open.
+void release(Node& node, std::uint64_t a, Release how) {
+	if (how == Release::at_open) { return; }
+	node.recover(a);
+	node[a].store.reset();
+	if (how == Release::settled) { node.host->settle(node.host->loop(a)); }
+}
+
+// A1. Group a, released with batches after its last checkpoint (its Store ended, never closed),
+// is deleted: its entry is deleted with a floor at its last record, its artifacts go, the log
+// forgets it and a view of it lists nothing. A create in the same session, and one after a reopen,
+// start it empty as its second incarnation, after the floor; a reopen recovers what the new
+// incarnation wrote alone. b, open with batches, and c, closed, share its shard and its log; d
+// lives in another slot: each keeps every acknowledged record.
+void released_empty(Release how) {
+	fl::filesystem disk;
+	const auto ids = slot_mates(1, 3);
+	const auto a = ids[0], b = ids[1], c = ids[2];
+	std::uint64_t d = 2;
+	while (hd::slot(d) == hd::slot(a)) { ++d; }
+	const auto at = " (" + named(how) + ")";
+	const State b_state{"b-state", {"b-1", "b-2"}}, c_state{"c-state", {}}, d_state{"d-state", {"d-1"}}, a_new{"a-new", {"a-new-2"}};
+	std::uint64_t floor = 0;
+	std::set<std::string> old;
+	auto deletes = [&](Node& node) {
+		check(node.status(a) == j::GroupStatus::stored && !node.host->holding(a) && node.host->entry(a)->state == j::GroupState::open, "group a is released" + at);
+		auto view = node.host->group_io(a);
+		std::size_t listed = 0;
+		for (auto cursor = view->scan_directory(); cursor->next();) { ++listed; }
+		check(listed == old.size(), "a view of the released group lists its artifacts" + at);
+		node.host->delete_group(a);
+		check(node.status(a) == j::GroupStatus::none, "a deleted group's status is none" + at);
+		const auto entry = node.host->entry(a);
+		check(entry && entry->state == j::GroupState::deleted && entry->manifest.empty() && entry->base == floor && entry->bound == 0 && entry->incarnation == 1 && entry->mark == entry->high,
+			"its entry is deleted: no checkpoint record, a floor at its last record, its incarnation kept, no serials left" + at);
+		check(node.files(a).empty(), "its artifacts are gone" + at);
+		auto& turns = node[a].turns();
+		check(!turns.holds(a) && !turns.has_group(a) && !turns.evicted(a) && turns.retired(a) == floor + 1, "the log forgets it and retires its sequences through the floor" + at);
+		check(!view->scan_directory()->next(), "a view taken before the delete lists nothing" + at);
+	};
+	auto recreates = [&](Node& node) {
+		node[a].append("a-new-1");
+		check(node[a].recovered == State{}, "the next create starts the group empty" + at);
+		node[a].checkpoint("a-new"); node[a].append("a-new-2");
+		check(node.host->entry(a)->incarnation == 2, "the next create is its second incarnation" + at);
+		check(node[a].turns().sequence(a) > floor + 1, "its records follow the deleted incarnation's floor" + at);
+		for (const auto& name : node.files(a)) { check(name.starts_with(hd::group_prefix(a) + "artifact-" + hd::hex(2, 16)), "its artifacts are named by the new incarnation: " + name + at); }
+	};
+	{
+		Node node(disk);
+		node[a].checkpoint("a-old"); node[a].append("a-1"); node[a].checkpoint("a-old-2"); node[a].append("a-2"); node[a].append("a-3");
+		node[b].checkpoint("b-state"); node[b].append("b-1"); node[b].append("b-2");
+		node[c].checkpoint("c-state"); node[c].close();
+		node[d].checkpoint("d-state"); node[d].append("d-1");
+		old = node.files(a);
+		check(old.size() >= 2, "group a's checkpoints left artifacts: " + std::to_string(old.size()) + at);
+		floor = node[a].turns().sequence(a);
+		check(floor > node.host->entry(a)->base, "group a's last record is past its entry's base" + at);
+		if (how != Release::at_open) {
+			node[a].store.reset();
+			if (how == Release::settled) { node.host->settle(node.host->loop(a)); }
+			deletes(node);
+			recreates(node);
+			node[a].store.reset();
+			const auto again = node.recover(a);
+			check(again == a_new, "a recover in the same session reads the new incarnation alone: " + show(again) + at);
+		}
+	}
+	if (how == Release::at_open) {
+		{ Node node(disk); deletes(node); }
+		Node node(disk);
+		check(node.status(a) == j::GroupStatus::none && !node[a].turns().has_group(a), "a reopen recovers none of the deleted group's records" + at);
+		recreates(node);
+	}
+	Node node(disk);
+	const auto c_status = node.status(c);
+	const auto a_got = node.recover(a), b_got = node.recover(b), c_got = node.recover(c), d_got = node.recover(d);
+	check(a_got == a_new, "a reopened host recovers the new incarnation alone: " + show(a_got) + at);
+	check(b_got == b_state, "b keeps every acknowledged record: " + show(b_got) + at);
+	check(c_status == j::GroupStatus::closed && c_got == c_state, "c stays closed with its checkpoint: " + show(c_got) + at);
+	check(d_got == d_state, "d keeps every acknowledged record: " + show(d_got) + at);
+}
+
+void reopen_empty() {
+	closed_empty();
+	for (auto how : releases) { released_empty(how); }
+}
+
 // A1. A deleted group stays deleted: a reopen while the log still holds its old records, a later
 // commit of its slot (a create of a slot mate), a reopen after it, and a re-partition all keep it
 // at none; then it is created on the re-partitioned host and keeps its new records.
@@ -221,46 +316,60 @@ void stays_deleted() {
 	check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint after the re-partition");
 }
 
-// The base disk of the crash cases: a closed with two checkpoints' artifacts, b open with batches
-// in its shard, c closed in its shard.
-struct Base { fl::filesystem disk; std::uint64_t a = 0, b = 0, c = 0; std::set<std::string> artifacts; };
-void populate(Base& base) {
+// The base disk of the crash cases: a closed with two checkpoints' artifacts, or released with a
+// batch after its last checkpoint; b open with batches in its shard; c closed in its shard.
+struct Base { fl::filesystem disk; bool released = false; std::uint64_t a = 0, b = 0, c = 0; std::set<std::string> artifacts; State whole; };
+void populate(Base& base, bool released) {
 	const auto ids = slot_mates(1, 3);
-	base.a = ids[0]; base.b = ids[1]; base.c = ids[2];
+	base.released = released; base.a = ids[0]; base.b = ids[1]; base.c = ids[2];
 	Node node(base.disk);
-	node[base.a].checkpoint("a-old"); node[base.a].append("a-1"); node[base.a].checkpoint("a-state"); node[base.a].close();
+	node[base.a].checkpoint("a-old"); node[base.a].append("a-1"); node[base.a].checkpoint("a-state");
+	if (released) { node[base.a].append("a-2"); base.whole = State{"a-state", {"a-2"}}; }
+	else { node[base.a].close(); base.whole = State{"a-state", {}}; }
 	node[base.b].checkpoint("b-state"); node[base.b].append("b-1"); node[base.b].append("b-2");
 	node[base.c].checkpoint("c-state"); node[base.c].close();
 	base.artifacts = node.files(base.a);
 }
-// After a cut and a reopen: group a whole (closed, every artifact, its checkpoint recovered) or
-// none of it (status none, a deleted entry, no artifact), and b and c intact. Whether a is gone.
+// After a cut and a reopen: group a whole (closed or released as it was, every artifact, its
+// checkpoint and batches recovered) or none of it (status none, a deleted entry, no artifact,
+// and a group created again recovers only its own records), and b and c intact. Whether a is gone.
 bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
-	Node node(disk);
 	bool gone = false;
-	const auto status = node.status(base.a);
-	if (status == j::GroupStatus::closed) {
-		check(node.files(base.a) == base.artifacts, "a whole group keeps every artifact: " + at);
-		State state;
-		try { state = node.recover(base.a); } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
-		check(state == State{"a-state", {}}, "a whole group recovers its checkpoint: " + show(state) + ", " + at);
-	} else if (status == j::GroupStatus::none) {
-		gone = true;
-		const auto entry = node.host->entry(base.a);
-		check(entry && entry->state == j::GroupState::deleted && entry->mark == entry->high, "a gone group's entry is deleted with no serials left: " + at);
-		check(node.files(base.a).empty(), "a gone group has no artifact: " + at);
-	} else {
-		check(false, "group a is closed or gone, never another status (" + std::to_string(static_cast<int>(status)) + "): " + at);
+	{
+		Node node(disk);
+		const auto status = node.status(base.a);
+		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed)) {
+			check(node.files(base.a) == base.artifacts, "a whole group keeps every artifact: " + at);
+			State state;
+			try { state = node.recover(base.a); } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
+			check(state == base.whole, "a whole group recovers its checkpoint and batches: " + show(state) + ", " + at);
+		} else if (status == j::GroupStatus::none) {
+			gone = true;
+			const auto entry = node.host->entry(base.a);
+			check(entry && entry->state == j::GroupState::deleted && entry->mark == entry->high, "a gone group's entry is deleted with no serials left: " + at);
+			check(node.files(base.a).empty(), "a gone group has no artifact: " + at);
+			check(!node[base.a].turns().has_group(base.a), "a gone group's records are not recovered: " + at);
+		} else {
+			check(false, "group a is whole or gone, never another status (" + std::to_string(static_cast<int>(status)) + "): " + at);
+		}
+		check(node.recover(base.b) == State{"b-state", {"b-1", "b-2"}}, "b keeps every acknowledged record: " + at);
+		check(node.status(base.c) == j::GroupStatus::closed && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
+		if (gone) { node[base.a].append("again"); }
 	}
-	check(node.recover(base.b) == State{"b-state", {"b-1", "b-2"}}, "b keeps every acknowledged record: " + at);
-	check(node.status(base.c) == j::GroupStatus::closed && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
-	if (gone) { node[base.a].append("again"); }
+	if (gone) {
+		Node node(disk);
+		const auto again = node.recover(base.a);
+		check(again == State{"", {"again"}}, "a group created again recovers only its own records: " + show(again) + ", " + at);
+	}
 	return gone;
 }
+// Ends a released group's Store as `how` says (release), on a host open on the crash disk.
+void prepare(Node& node, const Base& base, Release how) { if (base.released) { release(node, base.a, how); } }
 // The mutations a delete of a makes on a host open on a snapshot of the base disk.
-std::uint64_t deleting(const Base& base) {
+std::uint64_t deleting(const Base& base, Release how) {
 	auto disk = base.disk.snapshot();
 	Node node(disk);
+	prepare(node, base, how);
 	const auto start = disk.mutations();
 	node.host->delete_group(base.a);
 	return disk.mutations() - start;
@@ -274,72 +383,83 @@ std::optional<j::GroupEntry> filed(fl::filesystem& disk, std::uint64_t group) {
 	if (auto found = entries.find(group); found != entries.end()) { return found->second; }
 	return std::nullopt;
 }
+// The kinds of group a delete takes: closed, and released each way.
+struct Kind { bool released; Release how; std::string name; };
+const std::vector<Kind> kinds{{false, Release::at_open, "closed"}, {true, Release::unsettled, "released unsettled"}, {true, Release::settled, "released settled"}, {true, Release::at_open, "released at open"}};
 
 // A2. A power cut after each mutation of delete_group, under several crash draws, then a reopen:
-// group a is whole or gone, never part, and b and c keep every record. Both outcomes occur.
+// group a, closed or released, is whole or gone, never part, and b and c keep every record. Both
+// outcomes occur for each kind.
 void crash() {
-	Base setup; populate(setup);
-	const auto total = deleting(setup);
-	check(total > 0, "the delete writes");
-	std::size_t whole = 0, gone = 0;
-	for (std::uint64_t cut = 0; cut <= total; ++cut) {
-		for (std::uint64_t seed = 0; seed < 4; ++seed) {
-			auto disk = setup.disk.snapshot();
-			const auto at = "cut " + std::to_string(cut) + " of " + std::to_string(total) + ", seed " + std::to_string(seed);
-			{
-				Node node(disk);
-				disk.power_off_after(cut);
-				try { node.host->delete_group(setup.a); } catch (const std::exception&) {}
+	for (const auto& kind : kinds) {
+		Base setup; populate(setup, kind.released);
+		const auto total = deleting(setup, kind.how);
+		check(total > 0, "the delete writes: " + kind.name);
+		std::size_t whole = 0, gone = 0;
+		for (std::uint64_t cut = 0; cut <= total; ++cut) {
+			for (std::uint64_t seed = 0; seed < 4; ++seed) {
+				auto disk = setup.disk.snapshot();
+				const auto at = kind.name + ", cut " + std::to_string(cut) + " of " + std::to_string(total) + ", seed " + std::to_string(seed);
+				{
+					Node node(disk);
+					prepare(node, setup, kind.how);
+					disk.power_off_after(cut);
+					try { node.host->delete_group(setup.a); } catch (const std::exception&) {}
+				}
+				disk.crash(cut * 7919 + seed, sector_cut);
+				(verify(disk, setup, at) ? gone : whole) += 1;
 			}
-			disk.crash(cut * 7919 + seed, sector_cut);
-			(verify(disk, setup, at) ? gone : whole) += 1;
 		}
+		check(whole > 0 && gone > 0, "cuts leave the whole group and none of it: " + kind.name + ", " + std::to_string(whole) + " whole, " + std::to_string(gone) + " gone");
 	}
-	check(whole > 0 && gone > 0, "cuts leave the whole group and none of it: " + std::to_string(whole) + " whole, " + std::to_string(gone) + " gone");
 }
 
 // A2. A delete recorded with its artifacts still on disk (a cut after its first commit), then a
 // power cut after each mutation of the open that finishes it, then a reopen: the group is gone.
 void crash_finish() {
-	Base setup; populate(setup);
-	const auto total = deleting(setup);
-	std::size_t unfinished = 0;
-	for (std::uint64_t cut = 0; cut < total; ++cut) {
-		for (std::uint64_t seed = 0; seed < 4; ++seed) {
-			auto recorded = setup.disk.snapshot();
-			{
-				Node node(recorded);
-				recorded.power_off_after(cut);
-				try { node.host->delete_group(setup.a); } catch (const std::exception&) {}
-			}
-			recorded.crash(cut * 7919 + seed, sector_cut);
-			const auto entry = filed(recorded, setup.a);
-			bool left = false;
-			for (const auto& name : recorded.list("host")) { left |= name.starts_with(hd::group_prefix(setup.a)); }
-			if (!entry || entry->state != j::GroupState::deleted || !left) { continue; }
-			++unfinished;
-			std::uint64_t opening = 0;
-			{
-				auto probe = recorded.snapshot();
-				const auto start = probe.mutations();
-				{ Node node(probe); }
-				opening = probe.mutations() - start;
-			}
-			for (std::uint64_t at = 0; at <= opening; ++at) {
-				auto disk = recorded.snapshot();
-				const auto where = "delete cut " + std::to_string(cut) + " seed " + std::to_string(seed) + ", open cut " + std::to_string(at) + " of " + std::to_string(opening);
-				disk.power_off_after(at);
-				try { Node node(disk); } catch (const std::exception&) {}
-				disk.crash(at * 31 + cut, sector_cut);
-				check(verify(disk, setup, where), "a recorded delete stays deleted: " + where);
+	for (const auto& kind : kinds) {
+		Base setup; populate(setup, kind.released);
+		const auto total = deleting(setup, kind.how);
+		std::size_t unfinished = 0;
+		for (std::uint64_t cut = 0; cut < total; ++cut) {
+			for (std::uint64_t seed = 0; seed < 4; ++seed) {
+				auto recorded = setup.disk.snapshot();
+				{
+					Node node(recorded);
+					prepare(node, setup, kind.how);
+					recorded.power_off_after(cut);
+					try { node.host->delete_group(setup.a); } catch (const std::exception&) {}
+				}
+				recorded.crash(cut * 7919 + seed, sector_cut);
+				const auto entry = filed(recorded, setup.a);
+				bool left = false;
+				for (const auto& name : recorded.list("host")) { left |= name.starts_with(hd::group_prefix(setup.a)); }
+				if (!entry || entry->state != j::GroupState::deleted || !left) { continue; }
+				++unfinished;
+				std::uint64_t opening = 0;
+				{
+					auto probe = recorded.snapshot();
+					const auto start = probe.mutations();
+					{ Node node(probe); }
+					opening = probe.mutations() - start;
+				}
+				for (std::uint64_t at = 0; at <= opening; ++at) {
+					auto disk = recorded.snapshot();
+					const auto where = kind.name + ", delete cut " + std::to_string(cut) + " seed " + std::to_string(seed) + ", open cut " + std::to_string(at) + " of " + std::to_string(opening);
+					disk.power_off_after(at);
+					try { Node node(disk); } catch (const std::exception&) {}
+					disk.crash(at * 31 + cut, sector_cut);
+					check(verify(disk, setup, where), "a recorded delete stays deleted: " + where);
+				}
 			}
 		}
+		check(unfinished > 0, "some cut leaves a recorded delete unfinished: " + kind.name + ", " + std::to_string(unfinished));
 	}
-	check(unfinished > 0, "some cut leaves a recorded delete unfinished: " + std::to_string(unfinished));
 }
 
-// A3. Deleting an open group (held or released), one the host does not hold, a deleted one, or a
-// closed one while a hold of it is live is refused with its named error, and changes nothing.
+// A3. Deleting a group a Store holds (open, or closed under a pin), a released one with a record
+// staged or in flight, one the host does not hold, or a deleted one is refused with its named
+// error and changes nothing. The record staged at the refusals stays the released group's.
 void refused() {
 	fl::filesystem disk;
 	Node node(disk);
@@ -358,11 +478,16 @@ void refused() {
 		const auto* system = dynamic_cast<const std::system_error*>(&error);
 		return system && system->code() == std::error_code(EWOULDBLOCK, std::generic_category());
 	};
-	refuses(a, logic, "an open group a Store holds");
+	refuses(a, busy, "an open group a Store holds");
 	node[a].store.reset();
-	node.host->settle(node.host->loop(a));
-	check(!node.host->holding(a), "group a is released");
-	refuses(a, logic, "an open group no Store holds");
+	check(!node.host->holding(a) && node.status(a) == j::GroupStatus::stored, "group a is released");
+	auto& turns = node[a].turns();
+	turns.stage(j::TurnRecord{a, turns.sequence(a) + 1, j::TurnRecordKind::Batch, "a-2"});
+	refuses(a, logic, "a released group with a record staged");
+	const auto& write = turns.begin();
+	refuses(a, logic, "a released group with a record in flight");
+	check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the turn writes");
+	turns.log().flush(write); turns.completed();
 	refuses(99, logic, "a group the host does not hold");
 	{
 		auto pin = node.host->hold(b);
@@ -372,7 +497,7 @@ void refused() {
 	node[b].close();
 	node.host->delete_group(b);
 	refuses(b, logic, "a deleted group");
-	check(node.recover(a) == State{"a-state", {"a-1"}}, "the open group keeps its records");
+	check(node.recover(a) == State{"a-state", {"a-1", "a-2"}}, "the released group keeps its records, the one in flight at the refusal included");
 }
 
 // Whether `run` aborts, run in a forked child (this process must hold no other thread), its
@@ -389,8 +514,9 @@ bool aborts(const std::function<void()>& run) {
 	return child > 0 && ::waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-// A7. Each loop's own thread, the one that owns its range table, creates, writes, closes and at
-// once deletes its group, three times, while the other loop's thread does the same: no handoff
+// A7. Each loop's own thread, the one that owns its range table, creates, writes, closes or
+// releases (the middle round), and at once deletes its group, three times, while the other loop's
+// thread does the same: no handoff
 // (adopt_loop), no settle, and the owner check, on in this build, passes. The next incarnation
 // starts empty each time. A delete from a thread that does not own the loop aborts on the check.
 void loop_thread() {
@@ -407,9 +533,9 @@ void loop_thread() {
 				group.open();
 				check(group.recovered == State{}, "each incarnation starts empty");
 				group.append("batch-" + std::to_string(round)); group.checkpoint("state-" + std::to_string(round));
-				group.close();
+				if (round == 1) { group.append("after-" + std::to_string(round)); group.store.reset(); } else { group.close(); }
 				host->delete_group(ids[loop]);
-				check(host->status(ids[loop]) == j::GroupStatus::none, "the loop's thread deletes its group right after closing it");
+				check(host->status(ids[loop]) == j::GroupStatus::none, "the loop's thread deletes its group right after closing or releasing it");
 			}
 			done += 1;
 		} catch (const std::exception& error) { errors[loop] = error.what(); }
