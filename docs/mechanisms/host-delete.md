@@ -38,15 +38,18 @@ is `TurnDriver::sequence` in all three.
 | State | `delete_group` | a power cut, then an open |
 |---|---|---|
 | open, held by a Store | `EWOULDBLOCK`, nothing written | the group as its log holds it |
-| released, records staged or in flight | `std::logic_error`, nothing written | the group as its log holds it |
+| released, records staged or in flight | `EWOULDBLOCK`, nothing written; retried once the turn completes | the group as its log holds it |
 | released, nothing staged | the steps below, floor `F = max(base, bound, sequence)` | see the steps |
 | closed, held (a pin) | `EWOULDBLOCK`, nothing written | the closed group |
 | closed | the steps below, floor `F = base` | see the steps |
-| in doubt, lost, deleted, unknown | `std::logic_error`, nothing written | unchanged |
+| any, its loop's turn driver failed | `EIO`, nothing written, until the host reopens | the group as its log holds it, the failed turn's records included or not |
+| in doubt (a failed close, or a failed first commit of a delete) | `EIO`, nothing written, until the host reopens | whichever entry the disk kept: the whole group or none of it |
+| lost, deleted, unknown | `std::logic_error`, nothing written | unchanged |
 
 `F` covers every record of the group in the log: a released group's last durable record is
 `sequence`, nothing is staged or in flight, and a bounded group's log never holds less than its
-bound. The delete keeps the incarnation; the next create bumps it and starts at `F + 2`
+bound. A failed driver is refused because it breaks the first premise: its failed turn's records
+may be durable past `sequence`, and only the next open reads which are. The delete keeps the incarnation; the next create bumps it and starts at `F + 2`
 (`TurnDriver::retired` is `F + 1`, the open record a writer may hold).
 
 What an open finds after a power cut at each disk step of the delete:
@@ -88,10 +91,10 @@ own artifacts, since names carry the incarnation.
 
 On the group's loop, synchronously:
 
-1. Refuse as the lifecycle table says: `std::logic_error` unless the group is closed or released,
+1. Refuse as the lifecycle table says: `std::logic_error` unless the group is closed, released or
+   in doubt; `std::system_error` with `EIO` while it is in doubt or its loop's driver has failed;
    `std::system_error` with `EWOULDBLOCK` (the code `hold()` gives a busy group) while a hold of
-   it is live, and `std::logic_error` while records of it are staged or in flight. Nothing is
-   written.
+   it is live or records of it are staged or in flight. Nothing is written.
 2. Commit the entry `deleted` with the floor `F` (`update`): the shard is written to `.pending`,
    synced, renamed, and the directory synced. This is the delete's point of no return. The
    loop's log then forgets the group.
@@ -104,8 +107,13 @@ released one's records in the log, the artifacts, the floor. After it, the group
 syncs the directory, and commits their marks. The artifacts never go before the record: a cut
 between them would leave a group whose checkpoint names missing files.
 
-A failure in step 2 leaves the group closed or released (`update` restores the entry in memory,
-and the log has not forgotten it); one in step 3 or 4 leaves it deleted, and the next open or
+A failure in step 2 leaves the group in doubt, as a failed close does: the rename may have
+reached the namespace, so the shard file may say `deleted` while memory holds the group as it
+was. `update` restores the entry and the delete marks it in doubt; the log has not forgotten it.
+Nothing holds or deletes it until the host reopens (`hold()` and `delete_group` fail with `EIO`),
+so no Store acknowledges a record past `F` that the deleted entry would supersede; the open finds
+the whole group or none of it. A later commit of its slot writes the entry as memory holds it,
+which is the whole group again. A failure in step 3 or 4 leaves it deleted, and the next open or
 create removes what is left.
 
 ## Threads and holds
