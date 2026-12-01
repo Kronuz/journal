@@ -384,12 +384,14 @@ public:
 		});
 	}
 	// A shared group closes (Journal::close): its replacement cycle and every mutation are
-	// settled, and its last record is a durable checkpoint covering every batch. The Store is
-	// done; a new one recovers the group from the host's table.
-	void close() {
+	// settled, and its last record is durable. Its checkpoint covers every batch, or `closed`, the
+	// caller's closed hard state (Frontier::closed), supersedes the batches after it. Close::deferred
+	// stages the table record for Host::commit_closes. The Store is done; a new one recovers the
+	// group, from the host's table once the close commits.
+	void close(std::string_view closed = {}, Close mode = Close::now) {
 		ready();
 		if (replacement_ && !replacement_->disposed) { throw std::logic_error("a replacement is pending"); }
-		try { journal_->close(); closed_ = true; } catch (...) { if (journal_->fenced()) { fence(); } throw; }
+		try { journal_->close(closed, mode); closed_ = true; } catch (...) { if (journal_->fenced()) { fence(); } throw; }
 	}
 	InventoryStats inventory_step(std::size_t budget = 128) {
 		healthy();

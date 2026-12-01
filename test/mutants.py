@@ -149,8 +149,8 @@ MUTANTS = {
         "journal_host_test", ["first_split_crash"]),
     # Review F3: park skips the groups a consumer created or attached without a hold (strata's).
     "park-skips-opened": ("include/journal/host.h",
-        "if (holding(group) || turns.staged(group) || turns.sealed(group)) { continue; }",
-        "if (holding(group) || opened_[at].contains(group) || turns.staged(group) || turns.sealed(group)) { continue; }",
+        "if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
+        "if (holding(group) || opened_[at].contains(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
         "journal_host_test", ["park_unheld"]),
     # Review F3: a closed or parked group keeps its opened_ entry: heap per closed group.
     "close-keeps-opened": ("include/journal/host.h",
@@ -158,9 +158,48 @@ MUTANTS = {
         "journal_host_test", ["park_unheld"]),
     # Review F3: park takes a group whose consumer has it open by its sealer (strata's index).
     "park-ignores-sealer": ("include/journal/host.h",
-        "if (holding(group) || turns.staged(group) || turns.sealed(group)) { continue; }",
-        "if (holding(group) || turns.staged(group)) { continue; }",
+        "if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
+        "if (holding(group) || turns.staged(group) || closes_[at].contains(group)) { continue; }",
         "journal_host_test", ["park_unheld"]),
+    # journal-clean-close A1: the close writes its frontier, not the record with the closed hard state.
+    "close-drops-closed": ("include/journal/journal.h",
+        "encode_manifest(record), mode)", "encode_manifest(frontier_), mode)",
+        "journal_host_test", ["close_superseded"]),
+    # A1/A2: recovery refuses a record whose closed hard state supersedes batches after its checkpoint.
+    "restore-refuses-superseded": ("include/journal/journal.h",
+        "if (frontier_.sequence != frontier_.base_sequence && frontier_.closed.empty()) { throw Corruption(\"checkpoint record covers an unaligned sequence\"); }",
+        "if (frontier_.sequence != frontier_.base_sequence) { throw Corruption(\"checkpoint record covers an unaligned sequence\"); }",
+        "journal_host_test", ["closed_recovery"]),
+    # A2: recovery takes the checkpoint's hard state, dropping the record's closed one.
+    "recovery-takes-checkpoint": ("include/journal/journal.h",
+        "if (frontier_.sequence != frontier_.base_sequence && frontier_.closed.empty()) { throw Corruption(",
+        "const bool superseded = !frontier_.closed.empty(); frontier_.closed.clear();\n\t\tif (frontier_.sequence != frontier_.base_sequence && !superseded) { throw Corruption(",
+        "journal_host_test", ["closed_recovery"]),
+    # A2: a second close writes the closed hard state its frontier carried, not its own.
+    "close-keeps-carried": ("include/journal/journal.h",
+        "if (!closed.empty()) { record.closed = closed; }", "if (record.closed.empty()) { record.closed = closed; }",
+        "journal_host_test", ["closed_recovery"]),
+    # A3 case 1/4: a reopen's hold leaves the staged close, so commit_closes closes a held group.
+    "reopen-keeps-staged": ("include/journal/host.h",
+        "\t\tcloses_[at].erase(group);  // a staged close is withdrawn: the group continues open\n", "",
+        "journal_host_test", ["staged_after_reopen"]),
+    # A3 case 2: park takes a group whose close is staged, with the log's record.
+    "park-takes-staged": ("include/journal/host.h",
+        "|| turns.sealed(group) || closes_[at].contains(group)) { continue; }", "|| turns.sealed(group)) { continue; }",
+        "journal_host_test", ["staged_park"]),
+    # A3 case 5: a delete leaves the staged close, so commit_closes closes a deleted group.
+    "delete-keeps-staged": ("include/journal/host.h",
+        "\t\tcloses_[loop(group)].erase(group);  // the delete supersedes a staged close\n", "",
+        "journal_host_test", ["staged_delete"]),
+    # A3: commit_closes forgets a record a sealer made durable in the window.
+    "commit-ignores-moved-log": ("include/journal/host.h",
+        " || turns.sequence(group) > record.sequence) { continue; }", ") { continue; }",
+        "journal_host_test", ["staged_sealed"]),
+    # A4: commit_closes commits each staged close on its own.
+    "commit-closes-each": ("include/journal/host.h",
+        "if (!closing.empty()) { close_into_table(closing); }",
+        "for (auto& record : closing) { std::vector<TurnRecord> one{record}; close_into_table(one); }",
+        "journal_sync_seam_test", ["commit_closes"]),
 }
 
 def main():

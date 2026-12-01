@@ -768,6 +768,339 @@ void lock() {
 	j::Host again(host_io(disk), host_identity, j::HostOptions{1, turn_options});
 	check(again.loops() == 1, "the lock is released with the host");
 }
+// journal-clean-close (docs/mechanisms/clean-close.md). A test hard state, "T<term>-V<vote>" with
+// the term zero-padded, so a later one sorts later, as the consumer's merge orders them.
+std::string hard(unsigned term, unsigned vote = 1) {
+	char text[24]; std::snprintf(text, sizeof text, "T%04u-V%u", term, vote); return text;
+}
+// The hard state a consumer recovers: the later of its bundle's, the record's closed one and each
+// batch's (consensus's merge).
+std::string recovered_hard(const State& state) {
+	auto later = std::max(state.bundle, state.closed);
+	for (const auto& batch : state.batches) { later = std::max(later, batch); }
+	return later;
+}
+// A group's checkpoint (hard state 1) and its ballot (2), a batch of hard state only, closed over
+// the ballot with the record staged (Close::deferred).
+void stage_close(Node& node, std::uint64_t group) {
+	node.checkpoint(group, hard(1)); node.append(group, hard(2));
+	node.store(group).close(hard(2), j::Close::deferred); node.stores.erase(group);
+}
+std::uint64_t other_slot(std::uint64_t group, bool same) {
+	auto other = group + 1;
+	while ((hd::slot(other) == hd::slot(group)) != same) { ++other; }
+	return other;
+}
+
+// A1. A close over batches of hard state only, with the closed hard state, closes into the table:
+// the entry's base is the last batch's record, its record (the new manifest format) holds the
+// closed hard state, and the log forgets the batches. Without a closed hard state such a close is
+// refused, and a group closed so (a log mutation above the base) is released, its batches in the
+// log. A group with no checkpoint closes so too. The old manifest format is refused.
+void close_superseded() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7, released = other_slot(group, false), bare = other_slot(released, false), old = other_slot(bare, false);
+	{
+		Node node(disk);
+		node.checkpoint(group, hard(1)); node.append(group, hard(2)); node.append(group, hard(3));
+		const auto last = node.turns(group).sequence(group);
+		bool refused = false, bounded = false;
+		try { node.store(group).close(); } catch (const std::logic_error&) { refused = true; }
+		check(refused, "a close over batches with no closed hard state is refused");
+		try { node.store(group).close(std::string(j::Journal::maximum_closed + 1, 'x')); } catch (const std::invalid_argument&) { bounded = true; }
+		check(bounded, "a closed hard state past its bound is refused");
+		node.store(group).close(hard(3)); node.stores.erase(group);
+		const auto entry = node.host->entry(group);
+		check(node.host->status(group) == j::GroupStatus::closed && entry && entry->base == last, "the group closes into the table at its last batch's record");
+		check(entry && entry->manifest.starts_with("KRNZJMC2") && entry->manifest.find(hard(3)) != std::string::npos, "its record, in the new manifest format, holds the closed hard state");
+		check(!node.turns(group).holds(group) && node.turns(group).retired(group) == last + 1, "the log forgets the superseded batches");
+
+		node.checkpoint(released, hard(1)); node.append(released, "entry");
+		bool kept = false;
+		try { node.store(released).close(); } catch (const std::logic_error&) { kept = true; }
+		node.stores.erase(released);
+		check(kept && node.host->status(released) == j::GroupStatus::stored, "a close over a log mutation (no closed hard state) is refused and the group released");
+
+		node.append(bare, hard(2));
+		node.store(bare).close(hard(2)); node.stores.erase(bare);
+		check(node.host->status(bare) == j::GroupStatus::closed, "a group with no checkpoint closes over its ballot");
+
+		node.host->create_group(old);
+		std::string manifest; j::put64(manifest, 0x31464d4a5a4e524bull); manifest.append(identity(old).data(), identity(old).size());
+		j::put64(manifest, 1); j::put64(manifest, 28); j::put64(manifest, 0); j::put32(manifest, j::crc32c(manifest));
+		node.turns(old).stage({old, 1, j::TurnRecordKind::Checkpoint, manifest, 0}); node.commit(old);
+	}
+	Node node(disk);
+	node.store(group);
+	const auto& state = node.recovered[group];
+	check(state.bundle == hard(1) && state.batches.empty() && state.closed == hard(3) && recovered_hard(state) == hard(3), "the closed group recovers its checkpoint and the record's hard state: " + state.closed);
+	const auto frontier = node.store(group).frontier();
+	check(frontier.sequence == 2 && frontier.base_sequence == 0, "the superseded batches keep their sequences, the checkpoint its base");
+	node.append(group, hard(4));
+	check(node.store(group).frontier().sequence == 3, "the next batch follows them");
+	node.store(released);
+	check(node.recovered[released].bundle == hard(1) && node.recovered[released].batches == std::vector<std::string>{"entry"} && node.recovered[released].closed.empty(), "the released group replays its batch from the log");
+	node.store(bare);
+	check(node.recovered[bare].bundle.empty() && node.recovered[bare].closed == hard(2) && node.store(bare).frontier().sequence == 1, "the group with no checkpoint recovers the record's hard state");
+	bool refused = false;
+	auto store = std::make_unique<j::Store>(*node.host, old, limits);
+	try { store->recover([](std::uint64_t, std::string_view) {}, [](const j::Frontier&, j::ArtifactReader&, std::span<j::ArtifactReader>) {}); }
+	catch (const j::Corruption&) { refused = true; }
+	check(refused, "a record in the old manifest format (KRNZJMF1) is refused");
+}
+
+// A2. Recovery from a record that closed over a ballot takes its later hard state: in the same
+// process from the table, in a new one from the table, and after a kill that follows the reopen
+// and comes before the next batch, from the log's restaged record. A second close writes its own
+// hard state, not the one its frontier carried.
+void closed_recovery() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	{
+		Node node(disk);
+		node.checkpoint(group, hard(1)); node.append(group, hard(2));
+		node.store(group).close(hard(2)); node.stores.erase(group);
+		node.store(group);
+		const auto& state = node.recovered[group];
+		check(state.bundle == hard(1) && state.batches.empty() && recovered_hard(state) == hard(2), "in the same process recovery takes the record's hard state: " + recovered_hard(state));
+		node.store(group).close(hard(2)); node.stores.erase(group);
+	}
+	{
+		Node node(disk);
+		check(node.host->status(group) == j::GroupStatus::closed, "a new process finds the group closed");
+		node.store(group);
+		check(recovered_hard(node.recovered[group]) == hard(2), "in a new process recovery takes the record's hard state: " + recovered_hard(node.recovered[group]));
+	}
+	disk.crash(0, sector_cut);
+	Node node(disk);
+	check(node.host->status(group) == j::GroupStatus::stored, "killed after the reopen, the group is open");
+	node.store(group);
+	const auto& state = node.recovered[group];
+	check(state.closed == hard(2) && state.batches.empty() && recovered_hard(state) == hard(2), "recovery from the log's restaged record takes its hard state: " + recovered_hard(state));
+	node.append(group, hard(3));
+	node.store(group).close(hard(3)); node.stores.erase(group);
+	node.store(group);
+	check(node.recovered[group].closed == hard(3) && recovered_hard(node.recovered[group]) == hard(3), "a second close writes its own hard state: " + node.recovered[group].closed);
+}
+
+// A3, the staged window (docs/mechanisms/clean-close.md). A staged close leaves the entry open
+// and the log as it was; commit_closes closes it into the table.
+void staged_commit() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	{
+		Node node(disk);
+		stage_close(node, group);
+		check(node.host->closing(group) && node.host->status(group) == j::GroupStatus::stored && node.host->entry(group)->state == j::GroupState::open, "a staged close leaves the entry open");
+		check(node.turns(group).holds(group), "and the log holds the group");
+		check(node.host->commit_closes() == 1, "commit_closes closes the staged group");
+		const auto entry = node.host->entry(group);
+		check(node.host->status(group) == j::GroupStatus::closed && entry->manifest.find(hard(2)) != std::string::npos && !node.host->closing(group), "into the table, with its closed hard state");
+		check(!node.turns(group).holds(group), "and the log forgets it");
+	}
+	Node node(disk);
+	node.store(group);
+	const auto& state = node.recovered[group];
+	check(state.bundle == hard(1) && state.batches.empty() && state.closed == hard(2), "the reopened host recovers the closed record");
+}
+
+// Case 1: a reopen withdraws the staged close; the group continues open, and commit_closes leaves
+// it so.
+void staged_reopen() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	{
+		Node node(disk);
+		stage_close(node, group);
+		node.store(group);
+		const auto& state = node.recovered[group];
+		check(!node.host->closing(group), "the new Store's hold withdraws the staged close");
+		check(state.bundle == hard(1) && state.batches == std::vector<std::string>{hard(2)} && state.closed.empty(), "the group continues from its log");
+		node.append(group, "after");
+		check(node.host->commit_closes() == 0 && node.host->status(group) == j::GroupStatus::stored, "commit_closes leaves the reopened group open");
+		node.append(group, "later");
+	}
+	Node node(disk);
+	node.store(group);
+	check(node.recovered[group].batches == std::vector<std::string>{hard(2), "after", "later"}, "every acknowledged batch recovers: " + join(node.recovered[group].batches));
+}
+
+// Case 2: park skips a group whose close is staged; commit_closes closes it with the staged
+// record, not the log's.
+void staged_park() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	Node node(disk);
+	node.checkpoint(group, hard(1));
+	node.store(group).close(hard(1), j::Close::deferred); node.stores.erase(group);
+	check(node.host->park(node.host->loop(group)) == 0 && node.host->closing(group), "park skips the staged group");
+	check(node.host->status(group) == j::GroupStatus::stored, "which stays open");
+	check(node.host->commit_closes() == 1, "commit_closes closes it");
+	const auto entry = node.host->entry(group);
+	check(node.host->status(group) == j::GroupStatus::closed && entry->manifest.find(hard(1)) != std::string::npos, "with the staged record's closed hard state");
+}
+
+// Case 3: another group's commit of the same slot writes the staged group's entry open, so a crash
+// before commit_closes recovers it from its log; commit_closes then closes it, the other open.
+void staged_slot_commit() {
+	const std::uint64_t group = 7, neighbor = other_slot(group, true);
+	for (bool commit : {false, true}) {
+		fl::filesystem disk;
+		{
+			Node node(disk);
+			stage_close(node, group);
+			node.checkpoint(neighbor, "other");
+			check(node.host->entry(group)->state == j::GroupState::open && node.host->closing(group), "the slot's commit keeps the staged entry open and staged");
+			if (commit) { check(node.host->commit_closes() == 1, "commit_closes closes it after the slot's commit"); }
+		}
+		if (!commit) { disk.crash(0, sector_cut); }
+		Node node(disk);
+		check(node.host->status(group) == (commit ? j::GroupStatus::closed : j::GroupStatus::stored), commit ? "the group is closed" : "a crash before commit_closes finds the group open");
+		check(node.host->status(neighbor) == j::GroupStatus::stored, "the neighbor is open");
+		node.store(group); node.store(neighbor);
+		const auto& state = node.recovered[group];
+		check(state.bundle == hard(1) && recovered_hard(state) == hard(2), "the group recovers its hard state either way: " + recovered_hard(state));
+		check(commit ? state.batches.empty() : state.batches == std::vector<std::string>{hard(2)}, "from the table, or its ballot from the log");
+		check(node.recovered[neighbor].bundle == "other", "the neighbor recovers its checkpoint");
+	}
+}
+
+// Case 4: commit_closes after a reopen takes nothing: no forget reaches the reopened group, which
+// appends and keeps it.
+void staged_after_reopen() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	{
+		Node node(disk);
+		stage_close(node, group);
+		node.store(group);
+		check(node.host->commit_closes() == 0 && node.host->status(group) == j::GroupStatus::stored, "commit_closes takes nothing from a reopened group");
+		bool appended = false;
+		try { node.append(group, "after"); appended = true; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+		check(appended, "the reopened group appends after commit_closes");
+	}
+	Node node(disk);
+	check(node.host->status(group) == j::GroupStatus::stored, "the group is open after a restart");
+	node.store(group);
+	check(node.recovered[group].batches == std::vector<std::string>{hard(2), "after"}, "with every acknowledged batch: " + join(node.recovered[group].batches));
+}
+
+// Case 5: a delete withdraws the staged close.
+void staged_delete() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7;
+	{
+		Node node(disk);
+		stage_close(node, group);
+		node.host->delete_group(group);
+		check(!node.host->closing(group) && node.host->status(group) == j::GroupStatus::none, "the delete withdraws the staged close");
+		check(node.host->commit_closes() == 0 && node.host->status(group) == j::GroupStatus::none, "commit_closes takes nothing");
+	}
+	Node node(disk);
+	check(node.host->status(group) == j::GroupStatus::none, "the group stays deleted");
+}
+
+// A sealer registered across the staged window seals a record that becomes durable: commit_closes
+// leaves the group open, so the acknowledged record is never forgotten.
+void staged_sealed() {
+	fl::filesystem disk;
+	{
+		Node node(disk);
+		auto& host = *node.host;
+		auto& turns = node.turns(7);
+		host.create_group(7);
+		turns.stage({7, 1, j::TurnRecordKind::Checkpoint, "m1", 0}); turns.commit();
+		host.close_group(7, 1, "m1", j::Close::deferred);
+		Writer writer{turns};
+		writer.open = j::TurnRecord{7, 2, j::TurnRecordKind::Batch, "t1", 0};
+		turns.seal(7, writer.sealer(), &writer);
+		turns.wake();
+		task::inline_scheduler loop;
+		task::spawn(task::scheduler_ref::of(loop), writer.wait(2, "t1")); loop.run();
+		turns.commit(); loop.run();
+		turns.unseal(7, &writer);
+		check(writer.acknowledged == std::vector<std::string>{"t1"} && turns.sequence(7) == 2, "the sealed record is acknowledged in the window");
+		check(host.commit_closes() == 0 && host.status(7) == j::GroupStatus::stored, "commit_closes leaves the group whose log moved open");
+		check(writer.errors.empty(), "and fails no wait");
+	}
+	Node node(disk);
+	const auto& records = node.turns(7).records(7);
+	check(records.size() == 2 && records[1].payload == "t1", "the acknowledged record recovers");
+}
+
+// A failed commit_closes (a full disk) leaves each staged group open, in doubt: no Store holds it
+// until the host reopens, none stays staged, and the reopened host recovers it from its log.
+void staged_failed() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7, other = other_slot(group, false);
+	{
+		Node node(disk);
+		stage_close(node, group); stage_close(node, other);
+		node.io->full = true;
+		bool threw = false;
+		try { node.host->commit_closes(); } catch (const std::system_error&) { threw = true; }
+		check(threw && !node.io->full, "commit_closes's table write fails");
+		for (auto id : {group, other}) {
+			const auto entry = node.host->entry(id);
+			check(entry->state == j::GroupState::open && entry->in_doubt && !node.host->closing(id), "each staged group is open, in doubt, and no longer staged");
+			bool refused = false;
+			try { node.store(id); } catch (const std::system_error& error) { refused = error.code() == std::errc::io_error; }
+			node.stores.erase(id);
+			check(refused, "the live host refuses to hold it");
+		}
+		check(node.host->commit_closes() == 0, "a second commit_closes takes nothing");
+	}
+	Node node(disk);
+	for (auto id : {group, other}) {
+		node.store(id);
+		const auto& state = node.recovered[id];
+		check(node.host->status(id) == j::GroupStatus::stored && state.batches == std::vector<std::string>{hard(2)} && recovered_hard(state) == hard(2), "after a restart it recovers from its log");
+	}
+}
+
+// (d)'s crash points across commit_closes: a fault at each of its operations, before or after the
+// operation's effect, then a power cut. A staged group recovers its hard state whether the cut
+// left it closed (the record) or open (its log), and the crash before commit_closes is open.
+void staged_crash() {
+	std::size_t points = 0, closed = 0;
+	const std::uint64_t group = 7, other = other_slot(group, false);
+	auto recover = [&](fl::filesystem& disk, const std::string& at) {
+		Node node(disk);
+		for (auto id : {group, other}) {
+			const auto status = node.host->status(id);
+			try { node.store(id); } catch (const std::exception& error) { check(false, at + "recovery: " + error.what()); continue; }
+			const auto& state = node.recovered[id];
+			const bool table = status == j::GroupStatus::closed;
+			closed += table;
+			check((table || status == j::GroupStatus::stored) && state.bundle == hard(1) && recovered_hard(state) == hard(2) &&
+				(table ? state.batches.empty() && state.closed == hard(2) : state.batches == std::vector<std::string>{hard(2)}), at + "the group recovers its hard state");
+		}
+	};
+	for (std::uint64_t seed = 0; seed < 4; ++seed) {
+		fl::filesystem disk;
+		{ Node node(disk); stage_close(node, group); stage_close(node, other); }
+		disk.crash(seed, sector_cut); ++points;
+		recover(disk, "before commit_closes, seed " + std::to_string(seed) + ": ");
+	}
+	const char* names[] = {"write", "sync", "sync_directory", "create", "replace", "remove"};
+	for (auto kind : {fl::op::remove, fl::op::create, fl::op::write, fl::op::sync, fl::op::replace, fl::op::sync_directory}) {
+		for (bool after : {false, true}) {
+			for (std::uint64_t seed = 0; seed < 4; ++seed) {
+				fl::filesystem disk;
+				{
+					Node node(disk);
+					stage_close(node, group); stage_close(node, other);
+					disk.add_fault(fl::fault{kind, 1, EIO, after});
+					try { node.host->commit_closes(); } catch (const std::system_error&) {}
+					disk.clear_faults();
+				}
+				disk.crash(seed); ++points;
+				recover(disk, std::string(names[int(kind)]) + (after ? " after" : " before") + ", seed " + std::to_string(seed) + ": ");
+			}
+		}
+	}
+	std::cout << "staged_crash: " << points << " points, " << closed << " groups recovered closed\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -780,7 +1113,10 @@ int main(int argc, char** argv) {
 		{"idle_crash", idle_crash}, {"idle_damage", idle_damage},
 		{"split_crash", split_crash}, {"table_damage", table_damage}, {"park_mid_turn", park_mid_turn}, {"split_stale_node", split_stale_node},
 		{"idle_unmanifested", idle_unmanifested}, {"split_orphan", split_orphan}, {"missing_shard", missing_shard}, {"first_split_crash", first_split_crash},
-		{"park_unheld", park_unheld}};
+		{"park_unheld", park_unheld},
+		{"close_superseded", close_superseded}, {"closed_recovery", closed_recovery}, {"staged_commit", staged_commit}, {"staged_reopen", staged_reopen},
+		{"staged_park", staged_park}, {"staged_slot_commit", staged_slot_commit}, {"staged_after_reopen", staged_after_reopen}, {"staged_delete", staged_delete},
+		{"staged_sealed", staged_sealed}, {"staged_failed", staged_failed}, {"staged_crash", staged_crash}};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }

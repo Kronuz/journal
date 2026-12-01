@@ -90,6 +90,9 @@ private:
 	Scan scan_;
 };
 
+// A close's table record: committed now, or staged on the host until Host::commit_closes.
+enum class Close { now, deferred };
+
 // The host: its directory's lock, layout and group table, and one turn driver per loop. Opening
 // recovers every loop's log of the stored generation and marks the ids recovery calls lost in
 // the table before anything else; another L re-partitions first. Stores (store.h) open on it
@@ -226,6 +229,7 @@ public:
 			throw std::system_error(EWOULDBLOCK, std::generic_category(), "the group is held by a live Store or its last records are unsettled");
 		}
 		holds_.insert(group);
+		closes_[at].erase(group);  // a staged close is withdrawn: the group continues open
 		return std::unique_ptr<Hold>(new Hold(*this, group));
 	}
 	bool holding(std::uint64_t group) const { std::lock_guard lock(holds_mutex_); return holds_.contains(group); }
@@ -274,22 +278,46 @@ public:
 		dirty_[loop(group)].insert(group);
 		publish(group, entry);  // its views list its incarnation's artifacts, as the census counts them
 	}
-	// The table takes the group's last record, a checkpoint covering every batch; once that is
-	// durable the log forgets the group, so retention reclaims its records. As TurnLog's
-	// checkpoint guard does, it refuses a sequence below the group's last acknowledged record,
-	// in the log or the table, whose records the forget would drop. The forget fails the
+	// The table takes the group's last record, a checkpoint record that covers or supersedes every
+	// batch; once that is durable the log forgets the group, so retention reclaims its records. As
+	// TurnLog's checkpoint guard does, it refuses a sequence below the group's last acknowledged
+	// record, in the log or the table, whose records the forget would drop. The forget fails the
 	// group's durable() waiters with group_closed (TurnDriver::forget). A failed commit leaves the
 	// group open in memory and in later commits of its slot, in doubt (GroupEntry::in_doubt).
-	void close_group(std::uint64_t group, std::uint64_t sequence, std::string manifest) {
+	// Close::deferred stages the record instead, the entry still open, for commit_closes
+	// (docs/mechanisms/clean-close.md has the staged window's rules).
+	void close_group(std::uint64_t group, std::uint64_t sequence, std::string manifest, Close mode = Close::now) {
 		const auto base = held(group, GroupState::open).base;
 		auto& turns = driver_of(group);
 		if (turns.staged(group)) { throw std::logic_error("the group has records staged or in flight"); }
 		if (sequence < std::max(base, turns.sequence(group))) {
 			throw std::logic_error("a close behind the group's last acknowledged record");
 		}
-		std::vector<TurnRecord> closing{{group, sequence, TurnRecordKind::Checkpoint, std::move(manifest)}};
+		TurnRecord record{group, sequence, TurnRecordKind::Checkpoint, std::move(manifest)};
+		if (mode == Close::deferred) { closes_[loop(group)].insert_or_assign(group, std::move(record)); return; }
+		std::vector<TurnRecord> closing{std::move(record)};
 		close_into_table(closing);
 	}
+	// Closes every group whose close is still staged (close_group's Close::deferred) with one table
+	// commit, then the log forgets them; returns how many. A staged group whose log moved since (a
+	// sealed record) stays open. With no loop running, on a thread that owns each staged group's
+	// loop (adopt_loop). A failed commit leaves each of them open, in doubt, as a failed close
+	// does; none stays staged.
+	std::size_t commit_closes() {
+		std::vector<TurnRecord> closing;
+		for (std::uint32_t at = 0; at < closes_.size(); ++at) {
+			auto& turns = driver(at);
+			for (auto& [group, record] : closes_[at]) {
+				if (turns.staged(group) || turns.sealed(group) || turns.sequence(group) > record.sequence) { continue; }
+				closing.push_back(std::move(record));
+			}
+			closes_[at].clear();
+		}
+		if (!closing.empty()) { close_into_table(closing); }
+		return closing.size();
+	}
+	// Whether the group's close is staged for commit_closes. On the group's loop.
+	bool closing(std::uint64_t group) const { return closes_[loop(group)].contains(group); }
 	// Deletes a closed or released group (open, no Store holding it) so its next create_group
 	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
 	// forgets it, then its artifacts go. A power cut keeps all of it or none; an open finishes a
@@ -302,6 +330,7 @@ public:
 		// A failed turn's records may be durable past sequence(): only the next open reads them.
 		if (found->in_doubt || turns.failed()) { throw std::system_error(EIO, std::generic_category(), "the group is in doubt or its loop failed: it is deleted once the host reopens"); }
 		if (holding(group) || turns.staged(group)) { throw std::system_error(EWOULDBLOCK, std::generic_category(), "a Store holds the group or its records are unsettled"); }
+		closes_[loop(group)].erase(group);  // the delete supersedes a staged close
 		load(group);
 		auto& shard = shards_[host_detail::slot(group)];
 		auto deleted = shard.at(group);
@@ -327,7 +356,7 @@ public:
 		auto& turns = driver(at);
 		std::vector<TurnRecord> parking;
 		for (auto group : turns.log().idle()) {
-			if (holding(group) || turns.staged(group) || turns.sealed(group)) { continue; }
+			if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }
 			const auto* found = resident(group);
 			if (!found || found->state != GroupState::open || found->in_doubt) { continue; }
 			auto records = turns.log().peek(group);
@@ -414,7 +443,7 @@ private:
 	void settle_mark(std::uint64_t group, GroupEntry& entry) {
 		while (entry.mark < entry.next && !io_->entry_footprint(host_detail::artifact_name(group, entry.incarnation, entry.mark))) { ++entry.mark; }
 	}
-	// Each record, a group's last and a checkpoint covering every batch, becomes its table entry's
+	// Each record, a group's last and a checkpoint record covering every batch, becomes its table entry's
 	// base; the slots commit once, then the log forgets each group, and the closed entries and
 	// opened_ leave memory. A failed commit restores each entry open, in doubt.
 	void close_into_table(std::vector<TurnRecord>& records) {
@@ -423,7 +452,7 @@ private:
 			auto& entry = shards_[host_detail::slot(record.group)].at(record.group);
 			before.push_back(entry);
 			settle_mark(record.group, entry); entry.state = GroupState::closed; entry.base = record.sequence; entry.manifest = std::move(record.payload);
-			entry.bound = 0;  // the closing checkpoint covers every batch, so the base supersedes it
+			entry.bound = 0;  // the closing record covers every batch, so the base supersedes it
 			groups.insert(record.group); slots.insert(host_detail::slot(record.group));
 		}
 		try { commit(groups); }
@@ -620,7 +649,7 @@ private:
 		if (removed) { io_->sync_directory(); }
 		loops_ = stored;
 		if (stored != options_.loops) { repartition(); }
-		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_);
+		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
 		// Each driver's recovery stores its verdict before the driver writes its open record.
 		auto groups = known(loops_);
 		for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
@@ -805,6 +834,7 @@ private:
 	std::set<std::uint64_t> holds_;  // groups a live Store holds
 	std::vector<std::vector<std::uint64_t>> released_;  // per loop: groups whose holds ended, for settle()
 	std::vector<std::set<std::uint64_t>> dirty_;  // per loop: groups a create or reopen changed, committed before its next turn
+	std::vector<std::map<std::uint64_t, TurnRecord>> closes_;  // per loop: staged closes' records, for commit_closes
 	// Per loop: its groups' views' ranges. Loop l's table belongs to loop l's thread, the one that
 	// runs group_io and the table commits (publish) of l's groups, so no lock guards it; one shared
 	// table would race across loops. adopt_loop moves it to another thread. docs/mechanisms/host-ranges.md

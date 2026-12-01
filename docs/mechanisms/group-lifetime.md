@@ -19,7 +19,8 @@ durable, and without reopening the Host.
    and `recover` of the id in the same Host throw `std::system_error` with `EIO` until the Host
    reopens.
 2. **A hold ends at close or at the Journal's end.** `Store::close` (a checkpoint covering every
-   batch, durable) closes the group into the host's table and ends the hold at once. A Store that
+   batch, or a closed hard state superseding them, durable; [clean-close](clean-close.md)) closes
+   the group into the host's table, or stages its record there, and ends the hold at once. A Store that
    cannot close, fenced or with batches no checkpoint covers, ends its hold when its Journal ends:
    when the Store and every operation that holds the Journal are gone. Escaped readers do not
    extend it; they read immutable artifacts.

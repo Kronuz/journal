@@ -47,8 +47,9 @@ void expect(std::size_t actual, std::size_t wanted, const std::string& what) {
 	check(actual == wanted, what + ": " + std::to_string(actual) + ", wanted " + std::to_string(wanted));
 }
 
-// seam: IO::sync_files and sync_data_files calls, one per file; direct: File::sync and sync_data made past them.
-struct Counts { std::size_t seam = 0, seam_data = 0, direct = 0, direct_data = 0, directory = 0; };
+// seam: IO::sync_files and sync_data_files calls, one per file; seam_calls: sync_files calls; direct:
+// File::sync and sync_data made past them.
+struct Counts { std::size_t seam = 0, seam_calls = 0, seam_data = 0, direct = 0, direct_data = 0, directory = 0; };
 
 // A file that counts the syncs made on it directly; the seam unwraps it to the inner file.
 class CountedFile final : public j::File {
@@ -83,6 +84,7 @@ public:
 	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { return wrap(io_->open_reclaim_candidate(name)); }
 	void sync_directory() override { ++counts.directory; if (!skip_) { io_->sync_directory(); } }
 	void sync_files(std::span<j::File* const> files) override {
+		++counts.seam_calls;
 		for (auto* file : files) { ++counts.seam; if (!skip_) { static_cast<CountedFile&>(*file).inner->sync(); } }
 	}
 	void sync_data_files(std::span<j::File* const> files) override {
@@ -112,6 +114,32 @@ void host_table() {
 	expect(io->counts.seam - opened.seam, 1, "a table commit makes one seam sync");
 	expect(io->counts.direct - opened.direct, 0, "a table commit syncs no file past the seam");
 	expect(io->counts.directory - opened.directory, 1, "a table commit syncs the directory once");
+}
+
+// journal-clean-close A4: N closes staged (Close::deferred) sync nothing; one commit_closes then
+// syncs their shard files with one seam call and the directory once, where N closes made now sync
+// N times each.
+void commit_closes() {
+	fl::filesystem disk; disk.make_directory("host");
+	auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
+	j::Host host(io, host_identity, j::HostOptions{1, turn_options});
+	constexpr std::uint64_t groups = 16;
+	for (std::uint64_t group = 1; group <= 2 * groups; ++group) {
+		host.create_group(group);
+		host.driver_of(group).stage({group, 1, j::TurnRecordKind::Checkpoint, "m1", 0});
+	}
+	while (!host.driver(0).idle()) { host.driver(0).commit(); }
+	auto before = io->counts;
+	for (std::uint64_t group = 1; group <= groups; ++group) { host.close_group(group, 1, "m1", j::Close::deferred); }
+	expect(io->counts.seam_calls - before.seam_calls + io->counts.directory - before.directory, 0, "staging " + std::to_string(groups) + " closes syncs nothing");
+	expect(host.commit_closes(), groups, "commit_closes closes every staged group");
+	expect(io->counts.seam_calls - before.seam_calls, 1, "one commit_closes syncs the shard files with one seam call");
+	expect(io->counts.directory - before.directory, 1, "and the directory once");
+	before = io->counts;
+	for (std::uint64_t group = groups + 1; group <= 2 * groups; ++group) { host.close_group(group, 1, "m1"); }
+	expect(io->counts.seam_calls - before.seam_calls, groups, "the same closes made now sync once each");
+	expect(io->counts.directory - before.directory, groups, "and the directory once each");
+	for (std::uint64_t group = 1; group <= 2 * groups; ++group) { check(host.status(group) == j::GroupStatus::closed, "group " + std::to_string(group) + " is closed"); }
 }
 
 // Preparing a turn log segment syncs the preallocated file through the seam, then the directory.
@@ -195,7 +223,7 @@ void open_cost(std::size_t groups) {
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	if (only == "open_cost") { open_cost(argc > 2 ? std::stoul(argv[2]) : 200); return 0; }
-	const std::vector<std::pair<std::string, void (*)()>> cases{{"host_table", host_table}, {"turn_segments", turn_segments}, {"turn_flush", turn_flush}, {"journal_tail", journal_tail}};
+	const std::vector<std::pair<std::string, void (*)()>> cases{{"host_table", host_table}, {"turn_segments", turn_segments}, {"turn_flush", turn_flush}, {"journal_tail", journal_tail}, {"commit_closes", commit_closes}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

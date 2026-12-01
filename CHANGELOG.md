@@ -8,7 +8,20 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ## 2026-12-01
 
+### Added
+
+- `Store::close(closed, mode)`: a shared group closes into the table over batches of hard state
+  only when `closed`, the caller's closed hard state (at most 64 opaque bytes), supersedes them;
+  the record carries it as `Frontier::closed`, and every recovery returns it for the consumer's
+  later-wins merge. `Close::deferred` stages the record on the host, and `Host::commit_closes()`
+  closes every staged group with one table commit; a reopen, park, delete or a moved log keeps a
+  staged group open ([docs/mechanisms/clean-close.md](docs/mechanisms/clean-close.md)).
+
 ### Changed
+
+- The manifest format carries the closed hard state: `KRNZJMC1` and `KRNZJMC2` replace
+  `KRNZJMF1` and `KRNZJMF2`, which are refused (no reader for the old format). A manifest is 4
+  bytes longer plus its closed hard state, for owned journals too.
 
 - `Host::delete_group(group)` also deletes a released group: an open one no Store holds, whose
   records stay in the turn log after its last checkpoint (consensus's `Driver::leave`). The

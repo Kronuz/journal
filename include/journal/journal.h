@@ -46,6 +46,10 @@ struct Frontier {
 	std::uint64_t base_sequence = 0;
 	std::optional<ArtifactDescriptor> checkpoint;
 	std::vector<ArtifactDescriptor> dependencies;
+	// A shared group's closed hard state, opaque, from the close that wrote the record recovered
+	// (Store::close); empty for none. It supersedes the batches after the checkpoint, so a record
+	// with any has sequence >= base_sequence and the consumer takes the later of it and its own.
+	std::string closed;
 };
 
 // A session-bound publication selection, not a file pin or durable identifier.
@@ -256,9 +260,7 @@ public:
 			owner_->lock = io_.acquire_owner(false);
 			auto manifest = io_.open_existing(manifest_name);
 			auto manifest_length = manifest->size();
-			if (manifest_length != manifest_size && (manifest_length < manifest_v2_size || manifest_length > maximum_manifest_size)) {
-				throw Corruption("invalid manifest size");
-			}
+			if (manifest_length < manifest_size || manifest_length > maximum_manifest_size) { throw Corruption("invalid manifest size"); }
 			std::array<char, maximum_manifest_size> raw{};
 			read_all(*manifest, 0, std::span<char>(raw.data(), static_cast<std::size_t>(manifest_length)));
 			frontier_ = decode_manifest(std::string_view(raw.data(), static_cast<std::size_t>(manifest_length)));
@@ -350,18 +352,25 @@ public:
 		return turns_->stage(std::move(record), std::move(operation), token);
 	}
 	TurnDriver* turns() const noexcept { return turns_; }
-	// A shared group leaves its loop: the host's table takes its last record, which must be a
-	// durable checkpoint covering every batch, and the journal closes and releases the group.
-	// Recovering reopens it. A journal that cannot close releases the group when it ends.
-	void close() {
+	// A shared group leaves its loop: the host's table takes its last record, durable, and the
+	// journal closes and releases the group. The record covers every batch: its checkpoint does,
+	// or `closed`, the caller's closed hard state, supersedes the batches after it (they hold only
+	// hard state it carries; docs/mechanisms/clean-close.md). Close::deferred stages the record
+	// on the host until Host::commit_closes. Recovering reopens the group. A journal that cannot
+	// close releases the group when it ends.
+	void close(std::string_view closed = {}, Close mode = Close::now) {
 		writable();
 		if (!shared()) { throw std::logic_error("only a shared group closes"); }
-		if (frontier_.sequence != frontier_.base_sequence) { throw std::logic_error("closing needs a checkpoint covering every batch"); }
+		if (closed.size() > maximum_closed) { throw std::invalid_argument("the closed hard state exceeds its bound"); }
+		if (frontier_.sequence != frontier_.base_sequence && closed.empty()) { throw std::logic_error("closing needs a checkpoint covering every batch, or a closed hard state superseding them"); }
 		if (turns_->sequence(group_) != record_sequence_) { throw std::logic_error("the group's last record is not durable yet"); }
-		try { host_->close_group(group_, record_sequence_, encode_manifest(frontier_)); ready_ = false; }
+		Frontier record = frontier_;
+		if (!closed.empty()) { record.closed = closed; }
+		try { host_->close_group(group_, record_sequence_, encode_manifest(record), mode); ready_ = false; }
 		catch (...) { owner_->failed = true; throw; }
 		hold_.reset();
 	}
+	static constexpr std::size_t maximum_closed = 64;
 private:
 	friend class Store;
 	std::shared_ptr<AppendMutation> start_append(std::string_view batch, bool asynchronous) {
@@ -464,14 +473,15 @@ private:
 		return frontier.version == 1 ? detail::generation_name(frontier.generation) : "generation-" + detail::hexadecimal(frontier.journal_identity);
 	}
 	static constexpr std::string_view manifest_name = "manifest";
-	static constexpr std::uint64_t manifest_magic = 0x31464d4a5a4e524bull; // KRNZJMF1
+	static constexpr std::uint64_t manifest_magic = 0x31434d4a5a4e524bull; // KRNZJMC1
 	static constexpr std::uint64_t file_magic = 0x314154444a5a4e4bull;     // KNZJDTA1
-	static constexpr std::uint64_t manifest_v2_magic = 0x32464d4a5a4e524bull;
+	static constexpr std::uint64_t manifest_v2_magic = 0x32434d4a5a4e524bull; // KRNZJMC2
 	static constexpr std::uint64_t file_v2_magic = 0x324154444a5a4e4bull;
 	static constexpr std::uint32_t batch_magic = 0x3142544bu;             // KTB1
-	static constexpr std::size_t manifest_size = 52, file_header_size = 28, batch_header_size = 24;
-	static constexpr std::size_t manifest_v2_size = 108, file_header_v2_size = 60, maximum_dependencies = 8;
-	static constexpr std::size_t maximum_manifest_size = manifest_v2_size + maximum_dependencies * 28;
+	// Each manifest's least size, with no closed hard state; it adds the closed state's bytes.
+	static constexpr std::size_t manifest_size = 56, file_header_size = 28, batch_header_size = 24;
+	static constexpr std::size_t manifest_v2_size = 112, file_header_v2_size = 60, maximum_dependencies = 8;
+	static constexpr std::size_t maximum_manifest_size = manifest_v2_size + maximum_closed + maximum_dependencies * 28;
 	std::optional<std::shared_ptr<ArtifactOpen>> start_artifact_open(const PreparedArtifact& artifact, bool asynchronous) {
 		available();
 		if (!artifact.lease_ || artifact.lease_->owner != owner_) { throw std::invalid_argument("foreign or moved artifact preparation"); }
@@ -524,7 +534,7 @@ private:
 	}
 	static std::size_t reclaim_header_extent(std::string_view name, std::uint64_t length) {
 		if (name.starts_with("manifest.pending-")) {
-			return length == manifest_size || (length >= manifest_v2_size && length <= maximum_manifest_size) ? static_cast<std::size_t>(length) : 0;
+			return length >= manifest_size && length <= maximum_manifest_size ? static_cast<std::size_t>(length) : 0;
 		}
 		if (name.starts_with("artifact-")) { return length >= 8 ? static_cast<std::size_t>(std::min<std::uint64_t>(length, detail::artifact_v1_header_size)) : 0; }
 		auto size = name.starts_with("generation-") ? file_header_v2_size : file_header_size;
@@ -631,7 +641,8 @@ private:
 	}
 	template <class Restore> void restore_checkpoint(std::string_view record, Restore& restore) {
 		frontier_ = decode_manifest(record);
-		if (frontier_.sequence != frontier_.base_sequence) { throw Corruption("checkpoint record covers an unaligned sequence"); }
+		// A closed hard state supersedes the batches between the checkpoint and the record.
+		if (frontier_.sequence != frontier_.base_sequence && frontier_.closed.empty()) { throw Corruption("checkpoint record covers an unaligned sequence"); }
 		if (frontier_.checkpoint) {
 			validate_artifact_bound(*frontier_.checkpoint);
 			ArtifactReader checkpoint(io_, owner_, frontier_.identity, *frontier_.checkpoint);
@@ -682,16 +693,16 @@ private:
 			put32(result, static_cast<std::uint32_t>(frontier.dependencies.size()));
 			for (const auto& artifact : frontier.dependencies) { encode_artifact(result, artifact); }
 		}
+		put32(result, static_cast<std::uint32_t>(frontier.closed.size())); result += frontier.closed;
 		put32(result, crc32c(result));
 		return result;
 	}
 	static Frontier decode_manifest(std::string_view bytes) {
 		// The decoder checks its own length: a shared group's record reaches it unchecked.
-		if (bytes.size() != manifest_size && (bytes.size() < manifest_v2_size || bytes.size() > maximum_manifest_size)) { throw Corruption("invalid manifest size"); }
+		if (bytes.size() < manifest_size || bytes.size() > maximum_manifest_size) { throw Corruption("invalid manifest size"); }
 		if (crc32c(bytes.substr(0, bytes.size() - 4)) != checksum_at_end(bytes)) { throw Corruption("manifest checksum mismatch"); }
 		auto length = bytes.size(); auto magic = get64(bytes);
-		if ((magic != manifest_magic && magic != manifest_v2_magic) ||
-			(magic == manifest_magic && length != manifest_size) || (magic == manifest_v2_magic && length < manifest_v2_size)) {
+		if ((magic != manifest_magic && magic != manifest_v2_magic) || (magic == manifest_v2_magic && length < manifest_v2_size)) {
 			throw Corruption("unsupported journal manifest");
 		}
 		Frontier result;
@@ -703,7 +714,7 @@ private:
 			result.version = 2; result.base_sequence = get64(bytes);
 			for (char& byte : result.journal_identity) { byte = bytes.front(); bytes.remove_prefix(1); }
 			result.checkpoint = decode_artifact(bytes); auto count = get32(bytes);
-			if (count > maximum_dependencies || bytes.size() != std::uint64_t(count) * 28 + 4) { throw Corruption("invalid checkpoint dependency count"); }
+			if (count > maximum_dependencies || bytes.size() < std::uint64_t(count) * 28 + 8) { throw Corruption("invalid checkpoint dependency count"); }
 			for (std::uint32_t i = 0; i < count; ++i) {
 				auto artifact = decode_artifact(bytes);
 				if (artifact.identity == result.checkpoint->identity || std::find_if(result.dependencies.begin(), result.dependencies.end(), [&](const auto& previous) {
@@ -712,6 +723,9 @@ private:
 				result.dependencies.push_back(artifact);
 			}
 		}
+		auto closed = get32(bytes);
+		if (closed > maximum_closed || bytes.size() != std::uint64_t(closed) + 4) { throw Corruption("invalid closed hard state length"); }
+		result.closed.assign(bytes.substr(0, closed));
 		if ((result.version == 1 && result.generation != 1) || (result.version == 2 && result.generation < 2) ||
 			result.offset < (result.version == 1 ? file_header_size : file_header_v2_size) || result.offset > maximum_offset ||
 			result.sequence < result.base_sequence) {

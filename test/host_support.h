@@ -112,8 +112,9 @@ std::string read(j::ArtifactReader& reader) {
 	for (std::size_t at = 0; at < bytes.size();) { at += reader.read_at(at, std::span<char>(bytes.data() + at, bytes.size() - at)); }
 	return bytes;
 }
-// A group's state as recovery gives it: its checkpoint's bundle and the batches after it.
-struct State { std::string bundle; std::vector<std::string> batches; };
+// A group's state as recovery gives it: its checkpoint's bundle, the batches after it and the
+// record's closed hard state (Frontier::closed).
+struct State { std::string bundle; std::vector<std::string> batches; std::string closed; };
 
 struct Node {
 	fl::filesystem& disk;
@@ -134,8 +135,8 @@ struct Node {
 		if (host->status(group) == j::GroupStatus::none) { store->create(identity(group)); }
 		else {
 			auto& state = recovered[group]; state = {};
-			store->recover([&](std::uint64_t, std::string_view bytes) { state.batches.emplace_back(bytes); },
-				[&](const j::Frontier&, j::ArtifactReader& bundle, std::span<j::ArtifactReader>) { state.bundle = read(bundle); });
+			state.closed = store->recover([&](std::uint64_t, std::string_view bytes) { state.batches.emplace_back(bytes); },
+				[&](const j::Frontier&, j::ArtifactReader& bundle, std::span<j::ArtifactReader>) { state.bundle = read(bundle); }).closed;
 		}
 		commit(group);
 		while (!store->inventory_step(64).complete) {}
