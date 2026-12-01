@@ -290,16 +290,10 @@ public:
 		std::vector<TurnRecord> closing{{group, sequence, TurnRecordKind::Checkpoint, std::move(manifest)}};
 		close_into_table(closing);
 	}
-	// Deletes a closed or released group (its entry open, no Store holding it), so its next
-	// create_group starts it empty (docs/mechanisms/host-delete.md). Its entry commits deleted
-	// first, with no checkpoint record and a floor past every record of it in the log, which the
-	// log then forgets; then its artifacts go and a second commit moves its mark past them. A
-	// power cut keeps the whole group or none of it: an open finishes a recorded delete. Refused,
-	// changing nothing, with std::logic_error unless the group is closed or released or while
-	// records of it are staged or in flight, and with std::system_error(EWOULDBLOCK) while a hold
-	// of it is live. The first commit's failure leaves the group as it was, a later one deleted,
-	// whose rest the next open or create removes. Synchronous, on the group's loop, right after
-	// close_group or the release with no handoff.
+	// Deletes a closed or released group (open, no Store holding it) so its next create_group
+	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
+	// forgets it, then its artifacts go. A power cut keeps all of it or none; an open finishes a
+	// recorded delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
 	void delete_group(std::uint64_t group) {
 		const auto found = entry(group);
 		auto& turns = driver_of(group);

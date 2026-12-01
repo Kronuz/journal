@@ -6,6 +6,18 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-01
+
+### Changed
+
+- `Host::delete_group(group)` also deletes a released group: an open one no Store holds, whose
+  records stay in the turn log after its last checkpoint (consensus's `Driver::leave`). The
+  deleted entry's floor passes its last record, so recovery supersedes them, and the log forgets
+  the group; the crash contract is unchanged, the whole group or none
+  ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md)). A group a Store holds is
+  refused with `EWOULDBLOCK` whether open or closed (an open held one was `std::logic_error`), and
+  one with records staged or in flight with `std::logic_error`.
+
 ## 2026-11-24
 
 ### Changed
