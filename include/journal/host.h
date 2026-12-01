@@ -156,6 +156,7 @@ public:
 		turns.forget(group, std::numeric_limits<std::uint64_t>::max());
 		turns.log().refuse(group);
 		opened_[loop(group)].erase(group);
+		closes_[loop(group)].erase(group);  // a lost group's staged close is withdrawn
 	}
 	// The group's view of the directory: its own names, and a scan that probes its serials. On the
 	// group's loop, which owns the loop's range table (ranges_).
@@ -295,19 +296,22 @@ public:
 		}
 		TurnRecord record{group, sequence, TurnRecordKind::Checkpoint, std::move(manifest)};
 		if (mode == Close::deferred) { closes_[loop(group)].insert_or_assign(group, std::move(record)); return; }
+		closes_[loop(group)].erase(group);  // a close made now supersedes a staged close
 		std::vector<TurnRecord> closing{std::move(record)};
 		close_into_table(closing);
 	}
 	// Closes every group whose close is still staged (close_group's Close::deferred) with one table
-	// commit, then the log forgets them; returns how many. A staged group whose log moved since (a
-	// sealed record) stays open. With no loop running, on a thread that owns each staged group's
-	// loop (adopt_loop). A failed commit leaves each of them open, in doubt, as a failed close
-	// does; none stays staged.
+	// commit, then the log forgets them; returns how many. A staged group whose entry is no longer
+	// open (a failed lose) or whose log moved since (a sealed record) is skipped. With no loop
+	// running, on a thread that owns each staged group's loop (adopt_loop). A failed commit leaves
+	// each taken group open, in doubt, as a failed close does; none stays staged.
 	std::size_t commit_closes() {
 		std::vector<TurnRecord> closing;
 		for (std::uint32_t at = 0; at < closes_.size(); ++at) {
 			auto& turns = driver(at);
 			for (auto& [group, record] : closes_[at]) {
+				const auto* found = resident(group);
+				if (!found || found->state != GroupState::open || found->in_doubt) { continue; }
 				if (turns.staged(group) || turns.sealed(group) || turns.sequence(group) > record.sequence) { continue; }
 				closing.push_back(std::move(record));
 			}
@@ -445,21 +449,28 @@ private:
 	}
 	// Each record, a group's last and a checkpoint record covering every batch, becomes its table entry's
 	// base; the slots commit once, then the log forgets each group, and the closed entries and
-	// opened_ leave memory. A failed commit restores each entry open, in doubt.
+	// opened_ leave memory. Every closed entry is built before any entry changes, so a failure
+	// anywhere leaves each entry open, in doubt.
 	void close_into_table(std::vector<TurnRecord>& records) {
-		std::set<std::uint64_t> groups; std::set<std::uint32_t> slots; std::vector<GroupEntry> before; before.reserve(records.size());
-		for (auto& record : records) {
-			auto& entry = shards_[host_detail::slot(record.group)].at(record.group);
-			before.push_back(entry);
-			settle_mark(record.group, entry); entry.state = GroupState::closed; entry.base = record.sequence; entry.manifest = std::move(record.payload);
-			entry.bound = 0;  // the closing record covers every batch, so the base supersedes it
-			groups.insert(record.group); slots.insert(host_detail::slot(record.group));
-		}
-		try { commit(groups); }
-		catch (...) {
-			for (std::size_t i = 0; i < records.size(); ++i) {
-				auto& entry = shards_[host_detail::slot(records[i].group)].at(records[i].group);
-				entry = std::move(before[i]); entry.in_doubt = true;
+		std::set<std::uint64_t> groups; std::set<std::uint32_t> slots;
+		std::vector<GroupEntry*> entries; std::vector<GroupEntry> closed; bool swapped = false;
+		try {
+			entries.reserve(records.size()); closed.reserve(records.size());
+			for (auto& record : records) {
+				entries.push_back(&shards_[host_detail::slot(record.group)].at(record.group));
+				auto& entry = closed.emplace_back(*entries.back());
+				settle_mark(record.group, entry); entry.state = GroupState::closed; entry.base = record.sequence; entry.manifest = std::move(record.payload);
+				entry.bound = 0;  // the closing record covers every batch, so the base supersedes it
+				groups.insert(record.group); slots.insert(host_detail::slot(record.group));
+			}
+			for (std::size_t i = 0; i < entries.size(); ++i) { std::swap(*entries[i], closed[i]); }  // noexcept: from here only the commit throws
+			swapped = true;
+			commit(groups);
+		} catch (...) {
+			if (swapped) { for (std::size_t i = 0; i < entries.size(); ++i) { std::swap(*entries[i], closed[i]); } }
+			for (const auto& record : records) {
+				auto& shard = shards_[host_detail::slot(record.group)];
+				if (auto found = shard.find(record.group); found != shard.end()) { found->second.in_doubt = true; }
 			}
 			throw;
 		}

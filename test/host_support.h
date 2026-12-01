@@ -60,12 +60,13 @@ const j::AdmissionLimits limits{{64u << 20, 4096}, {1u << 20, 8}, {8u << 20, 8},
 j::Identity identity(std::uint64_t group) { j::Identity id{'G'}; for (unsigned i = 0; i < 8; ++i) { id[1 + i] = static_cast<char>(group >> (8 * i)); } return id; }
 
 // The host's IO, recording every name it is asked about, its scans and its lock's mode; armed,
-// it fails the next table shard write as a full disk would, or the next directory sync after
-// the change it would make durable (an EIO from fsync on the directory).
+// it fails the next table shard write as a full disk would, the next directory sync after the
+// change it would make durable (an EIO from fsync on the directory), or the next stat of a name
+// starting with `stat_fails` (an EIO from fstatat).
 class RecordingIO final : public j::IO {
 public:
 	explicit RecordingIO(std::shared_ptr<j::IO> io) : io_(std::move(io)) {}
-	std::vector<std::string> names; std::size_t scans = 0; std::optional<j::OwnerLockMode> lock_mode; bool full = false, sync_fails = false;
+	std::vector<std::string> names; std::size_t scans = 0; std::optional<j::OwnerLockMode> lock_mode; bool full = false, sync_fails = false; std::string stat_fails;
 	std::unique_ptr<j::OwnerLock> acquire_owner(bool create) override { return io_->acquire_owner(create); }
 	void open_existing_read_only_into(std::string_view name, j::File& file) override { note(name); io_->open_existing_read_only_into(name, file); }
 	bool open_reclaim_candidate_read_only_into(std::string_view name, j::File& file) override { note(name); return io_->open_reclaim_candidate_read_only_into(name, file); }
@@ -80,7 +81,11 @@ public:
 	void replace(std::string_view source, std::string_view destination) override { note(source); note(destination); io_->replace(source, destination); }
 	void remove(std::string_view name) override { note(name); io_->remove(name); }
 	std::unique_ptr<j::DirectoryCursor> scan_directory() override { ++scans; return io_->scan_directory(); }
-	std::optional<j::EntryFootprint> entry_footprint(std::string_view name) override { note(name); return io_->entry_footprint(name); }
+	std::optional<j::EntryFootprint> entry_footprint(std::string_view name) override {
+		note(name);
+		if (!stat_fails.empty() && name.starts_with(stat_fails)) { stat_fails.clear(); throw std::system_error(EIO, std::generic_category(), "the stat failed"); }
+		return io_->entry_footprint(name);
+	}
 	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { note(name); return io_->open_reclaim_candidate(name); }
 	void sync_directory() override {
 		if (sync_fails) { sync_fails = false; throw std::system_error(EIO, std::generic_category(), "the directory sync failed"); }

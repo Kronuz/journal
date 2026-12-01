@@ -42,6 +42,8 @@
 
 struct RangesTag { friend constexpr auto steal(RangesTag); };
 template struct Steal<RangesTag, &j::Host::ranges_>;
+struct ShardsTag { friend constexpr auto steal(ShardsTag); };
+template struct Steal<ShardsTag, &j::Host::shards_>;
 
 int checks = 0, failures = 0;
 
@@ -1058,11 +1060,89 @@ void staged_failed() {
 	}
 }
 
+// Review F2: a close made now of a staged group withdraws its staged close; commit_closes closes
+// the other staged group and throws nothing.
+void staged_then_now() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7, other = other_slot(group, false);
+	{
+		Node node(disk);
+		auto& host = *node.host;
+		for (auto id : {group, other}) { host.create_group(id); node.turns(id).stage({id, 1, j::TurnRecordKind::Checkpoint, "m" + std::to_string(id), 0}); node.commit(id); }
+		host.close_group(group, 1, "staged", j::Close::deferred);
+		host.close_group(other, 1, "staged", j::Close::deferred);
+		host.close_group(other, 1, "now");
+		check(!host.staged_close(other) && host.status(other) == j::GroupStatus::closed, "a close made now withdraws the group's staged close");
+		std::size_t taken = 0; std::string what;
+		try { taken = host.commit_closes(); } catch (const std::exception& error) { what = error.what(); }
+		check(what.empty() && taken == 1 && host.status(group) == j::GroupStatus::closed, "commit_closes closes the other staged group, throwing nothing: " + what);
+	}
+	Node node(disk);
+	check(node.host->entry(group)->manifest == "staged" && node.host->entry(other)->manifest == "now", "each keeps its own close's record");
+}
+
+// Review F2: a bounded group's loss withdraws its staged close (its bound set in memory, as an
+// open sets it). A loss whose table commit fails leaves the entry lost in memory and the close
+// staged: commit_closes skips the entry that is no longer open and closes the other.
+void staged_lose() {
+	const std::uint64_t group = 7, other = other_slot(group, false);
+	for (bool fails : {false, true}) {
+		fl::filesystem disk;
+		{
+			Node node(disk);
+			auto& host = *node.host;
+			stage_close(node, group); stage_close(node, other);
+			(host.*steal(ShardsTag{}))[hd::slot(other)].at(other).bound = 2;
+			node.io->full = fails;
+			bool threw = false;
+			try { host.lose(other); } catch (const std::system_error&) { threw = true; }
+			check(threw == fails && host.entry(other)->state == j::GroupState::lost, "the lose marks the entry lost in memory");
+			check(host.staged_close(other) == fails, fails ? "a failed lose leaves the close staged" : "the lose withdraws the staged close");
+			check(host.commit_closes() == 1 && host.status(group) == j::GroupStatus::closed, "commit_closes closes only the open group");
+			check(host.entry(other)->state == j::GroupState::lost && !host.staged_close(other), "the lost group stays lost, no longer staged");
+		}
+		Node node(disk);
+		check(node.host->status(group) == j::GroupStatus::closed && node.host->status(other) != j::GroupStatus::closed, "after a restart the open group is closed, the lost one is not");
+	}
+}
+
+// Review F1: a commit_closes that fails before its commit (an EIO from the stat of the second
+// group's artifact) leaves every staged group open, in doubt, never closed in memory: a later
+// commit of the first group's slot writes it open, and after a restart it recovers from its log.
+void staged_stat_eio() {
+	fl::filesystem disk;
+	const std::uint64_t group = 7, other = other_slot(group, false), neighbor = other_slot(group, true);
+	{
+		Node node(disk);
+		stage_close(node, group); stage_close(node, other);
+		node.io->stat_fails = hd::group_prefix(other);
+		bool threw = false;
+		try { node.host->commit_closes(); } catch (const std::system_error& error) { threw = error.code() == std::errc::io_error; }
+		check(threw && node.io->stat_fails.empty(), "the stat of the second group's artifact fails commit_closes");
+		for (auto id : {group, other}) {
+			const auto entry = node.host->entry(id);
+			check(entry->state == j::GroupState::open && entry->in_doubt && !node.host->staged_close(id), "each staged group is open, in doubt, and no longer staged");
+			bool refused = false;
+			try { node.store(id); } catch (const std::system_error& error) { refused = error.code() == std::errc::io_error; }
+			node.stores.erase(id);
+			check(refused, "the live host refuses to hold it");
+		}
+		node.checkpoint(neighbor, "other");
+	}
+	Node node(disk);
+	for (auto id : {group, other}) {
+		node.store(id);
+		const auto& state = node.recovered[id];
+		check(node.host->status(id) == j::GroupStatus::stored && state.batches == std::vector<std::string>{hard(2)} && recovered_hard(state) == hard(2), "after a restart it recovers from its log");
+	}
+}
+
 // (d)'s crash points across commit_closes: a fault at each of its operations, before or after the
 // operation's effect, then a power cut. A staged group recovers its hard state whether the cut
-// left it closed (the record) or open (its log), and the crash before commit_closes is open.
+// left it closed (the record) or open (its log), and the crash before commit_closes is open. A
+// fault at the second rename leaves one shard closed and the other open.
 void staged_crash() {
-	std::size_t points = 0, closed = 0;
+	std::size_t points = 0, closed = 0, open = 0;
 	const std::uint64_t group = 7, other = other_slot(group, false);
 	auto recover = [&](fl::filesystem& disk, const std::string& at) {
 		Node node(disk);
@@ -1071,7 +1151,7 @@ void staged_crash() {
 			try { node.store(id); } catch (const std::exception& error) { check(false, at + "recovery: " + error.what()); continue; }
 			const auto& state = node.recovered[id];
 			const bool table = status == j::GroupStatus::closed;
-			closed += table;
+			closed += table; open += !table;
 			check((table || status == j::GroupStatus::stored) && state.bundle == hard(1) && recovered_hard(state) == hard(2) &&
 				(table ? state.batches.empty() && state.closed == hard(2) : state.batches == std::vector<std::string>{hard(2)}), at + "the group recovers its hard state");
 		}
@@ -1084,22 +1164,25 @@ void staged_crash() {
 	}
 	const char* names[] = {"write", "sync", "sync_directory", "create", "replace", "remove"};
 	for (auto kind : {fl::op::remove, fl::op::create, fl::op::write, fl::op::sync, fl::op::replace, fl::op::sync_directory}) {
-		for (bool after : {false, true}) {
-			for (std::uint64_t seed = 0; seed < 4; ++seed) {
-				fl::filesystem disk;
-				{
-					Node node(disk);
-					stage_close(node, group); stage_close(node, other);
-					disk.add_fault(fl::fault{kind, 1, EIO, after});
-					try { node.host->commit_closes(); } catch (const std::system_error&) {}
-					disk.clear_faults();
+		for (std::uint64_t occurrence = 1; occurrence <= (kind == fl::op::replace ? 2u : 1u); ++occurrence) {
+			for (bool after : {false, true}) {
+				for (std::uint64_t seed = 0; seed < 4; ++seed) {
+					fl::filesystem disk;
+					{
+						Node node(disk);
+						stage_close(node, group); stage_close(node, other);
+						disk.add_fault(fl::fault{kind, occurrence, EIO, after});
+						try { node.host->commit_closes(); } catch (const std::system_error&) {}
+						disk.clear_faults();
+					}
+					disk.crash(seed); ++points;
+					recover(disk, std::string(names[int(kind)]) + " " + std::to_string(occurrence) + (after ? " after" : " before") + ", seed " + std::to_string(seed) + ": ");
 				}
-				disk.crash(seed); ++points;
-				recover(disk, std::string(names[int(kind)]) + (after ? " after" : " before") + ", seed " + std::to_string(seed) + ": ");
 			}
 		}
 	}
-	std::cout << "staged_crash: " << points << " points, " << closed << " groups recovered closed\n";
+	std::cout << "staged_crash: " << points << " points, " << closed << " groups recovered closed, " << open << " open\n";
+	check(closed > 0 && open > 0, "the faults leave groups closed and groups open");
 }
 }  // namespace
 
@@ -1116,7 +1199,8 @@ int main(int argc, char** argv) {
 		{"park_unheld", park_unheld},
 		{"close_superseded", close_superseded}, {"closed_recovery", closed_recovery}, {"staged_commit", staged_commit}, {"staged_reopen", staged_reopen},
 		{"staged_park", staged_park}, {"staged_slot_commit", staged_slot_commit}, {"staged_after_reopen", staged_after_reopen}, {"staged_delete", staged_delete},
-		{"staged_sealed", staged_sealed}, {"staged_failed", staged_failed}, {"staged_crash", staged_crash}};
+		{"staged_sealed", staged_sealed}, {"staged_failed", staged_failed}, {"staged_then_now", staged_then_now}, {"staged_lose", staged_lose},
+		{"staged_stat_eio", staged_stat_eio}, {"staged_crash", staged_crash}};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }

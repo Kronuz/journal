@@ -15,7 +15,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   the record carries it as `Frontier::closed`, and every recovery returns it for the consumer's
   later-wins merge. `Close::deferred` stages the record on the host, and `Host::commit_closes()`
   closes every staged group with one table commit; a reopen, park, delete or a moved log keeps a
-  staged group open ([docs/mechanisms/clean-close.md](docs/mechanisms/clean-close.md)).
+  staged group open, and a close made now or a loss withdraws its staged close. A failed table
+  close, at its commit or before it, leaves each group open, in doubt
+  ([docs/mechanisms/clean-close.md](docs/mechanisms/clean-close.md)).
 
 ### Changed
 

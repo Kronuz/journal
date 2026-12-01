@@ -66,16 +66,27 @@ What each event does to a group whose close is staged:
 | Another group's commit of the slot | unchanged | written open, kept in memory | unchanged | 3 |
 | `commit_closes` | takes it, clears the list | closed, base the record's | forgets the group | 4 |
 | `Host::delete_group` | withdraws it | deleted | forgets the group | 5 |
+| `Host::close_group(..., Close::now)` | withdraws it | closed, base the close's | forgets the group | review F2 |
+| `Host::lose` | withdraws it | lost | forgets the group | review F2 |
+| A failed `Host::lose` | unchanged; `commit_closes` skips it | lost in memory | unchanged | review F2 |
 | A sealer's record made durable in the window | `commit_closes` leaves it | open | keeps the record | ruling |
-| A failed `commit_closes` | cleared | open, in doubt | keeps every record | as a failed close |
+| A failed `commit_closes`, before or during its commit | cleared | open, in doubt | keeps every record | as a failed close; review F1 |
 | Crash before `commit_closes` | gone with memory | open on disk | keeps every record | (d) |
 
-Loss withdraws nothing: only a bounded group is lost in a live host (`Host::lose`), bounds are set
-at the host's open, and a bounded group's recover loses it, so no Store ever closes one.
+A close made now supersedes the staged one, as a delete does. A loss withdraws the staged close
+once the loss is durable; a Store never reaches it (a bounded group's recover loses it), but
+`Host::close_group` and `Host::lose` are public. A loss whose table commit fails leaves the
+entry lost in memory with the close staged.
 
-`commit_closes` takes a staged record only while its group's log is where the close left it:
-nothing staged or sealed, and no record durable past the close's. A sealer left registered across
-the window could make a record durable there; closing then would forget an acknowledged record.
+`commit_closes` takes a staged record only while its entry is resident, open and not in doubt,
+and its group's log is where the close left it: nothing staged or sealed, and no record durable
+past the close's. A sealer left registered across the window could make a record durable there;
+closing then would forget an acknowledged record. Any other record it skips without touching the
+rest.
+
+The table close builds every closed entry before it changes one, so a failure anywhere in it, a
+stat of an artifact as much as the commit, leaves each taken entry open, in doubt; none is closed
+in memory while its shard holds it open.
 
 ## Crash points
 
@@ -95,7 +106,9 @@ host reopens and reads which way each shard went.
 refusal, a group with no checkpoint, the old format refused), `closed_recovery` (A2: same
 process, new process, kill after reopen, a second close), and the staged window, one case per
 row: `staged_commit`, `staged_reopen`, `staged_park`, `staged_slot_commit`, `staged_after_reopen`,
-`staged_delete`, `staged_sealed`, `staged_failed`, `staged_crash` (a fault at each of the
-commit's operations, before and after it, then a power cut). `journal_sync_seam_test
+`staged_delete`, `staged_then_now`, `staged_lose` (the loss and the failed loss),
+`staged_sealed`, `staged_failed`, `staged_stat_eio` (a stat failure before the commit),
+`staged_crash` (a fault at each of the commit's operations, and at its second rename, before and
+after it, then a power cut; some groups recover closed and some open). `journal_sync_seam_test
 commit_closes` (A4) counts the syncs of 16 staged closes against 16 made now. `test/mutants.py`
 names a mutant for each rule and the case that kills it.

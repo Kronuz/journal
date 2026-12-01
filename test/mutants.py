@@ -195,6 +195,24 @@ MUTANTS = {
     "commit-ignores-moved-log": ("include/journal/host.h",
         " || turns.sequence(group) > record.sequence) { continue; }", ") { continue; }",
         "journal_host_test", ["staged_sealed"]),
+    # Review F1: close_into_table closes each entry as it builds it, so a later throw leaves the
+    # earlier ones closed in memory while the disk holds them open.
+    "close-before-built": ("include/journal/host.h",
+        "groups.insert(record.group); slots.insert(host_detail::slot(record.group));\n\t\t\t}\n\t\t\tfor (std::size_t i = 0; i < entries.size(); ++i) { std::swap(*entries[i], closed[i]); }  // noexcept: from here only the commit throws\n",
+        "groups.insert(record.group); slots.insert(host_detail::slot(record.group));\n\t\t\t\tstd::swap(*entries.back(), closed.back());\n\t\t\t}\n",
+        "journal_host_test", ["staged_stat_eio"]),
+    # Review F2: a close made now leaves the group's staged close for commit_closes.
+    "now-keeps-staged": ("include/journal/host.h",
+        "\t\tcloses_[loop(group)].erase(group);  // a close made now supersedes a staged close\n", "",
+        "journal_host_test", ["staged_then_now"]),
+    # Review F2: a loss leaves the group's staged close.
+    "lose-keeps-staged": ("include/journal/host.h",
+        "\t\tcloses_[loop(group)].erase(group);  // a lost group's staged close is withdrawn\n", "",
+        "journal_host_test", ["staged_lose"]),
+    # Review F2: commit_closes closes a staged entry that is no longer open (a failed lose).
+    "commit-trusts-staged": ("include/journal/host.h",
+        "\t\t\t\tif (!found || found->state != GroupState::open || found->in_doubt) { continue; }\n", "",
+        "journal_host_test", ["staged_lose"]),
     # A4: commit_closes commits each staged close on its own.
     "commit-closes-each": ("include/journal/host.h",
         "if (!closing.empty()) { close_into_table(closing); }",
