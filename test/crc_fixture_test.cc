@@ -20,10 +20,11 @@
  * THE SOFTWARE.
  */
 
-// CRC-32C compatibility. test/fixtures/crc32c holds a journal directory (batches, manifest,
-// checkpoint and dependency artifacts) and a turn log written by the byte-table CRC at
-// journal dbf753f. They must still verify and recover, a flipped byte must still be refused,
-// and crc32c()/Checksum must equal an independent bitwise CRC-32C for any fragmentation.
+// CRC-32C compatibility. test/fixtures/crc32c holds a journal directory (batches, KRNZJMC2
+// manifest, checkpoint and dependency artifacts) and a turn log, written with the byte-table
+// CRC the hardware routine must keep matching. They must still verify and recover, a flipped
+// byte must still be refused, and crc32c()/Checksum must equal an independent bitwise CRC-32C
+// for any fragmentation.
 // `crc_fixture_test --generate DIRECTORY` writes the fixtures with the code it is built from.
 #include "journal/journal.h"
 #if __has_include("journal/turn_log.h")
