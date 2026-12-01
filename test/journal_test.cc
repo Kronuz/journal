@@ -619,12 +619,13 @@ void posix() {
 }
 
 }  // namespace
-// `journal_test reopen_<case>` runs one case; with none, every case but the long reopen ones.
+// `journal_test <case>` runs one case; with none, every case but the long reopen ones.
 int main(int argc, char** argv) {
 	const std::map<std::string_view, std::function<void()>> cases{
 		{"reopen_clean_close", reopen_clean_close}, {"reopen_released", [] { reopen_released(false); reopen_released(true); }},
 		{"reopen_two_stores", reopen_two_stores}, {"reopen_refused", reopen_refused}, {"reopen_race", reopen_race}, {"reopen_crash", reopen_crash},
-		{"reopen_churn", reopen_churn}, {"reopen_heap", reopen_heap}, {"reopen_distinct", reopen_distinct}, {"reclaim_syncs", reclaim_syncs}, {"park_count", park_count}};
+		{"reopen_churn", reopen_churn}, {"reopen_heap", reopen_heap}, {"reopen_distinct", reopen_distinct}, {"reclaim_syncs", reclaim_syncs}, {"park_count", park_count},
+		{"footprint_plans", footprint_plans}, {"checkpoint_corruption", checkpoint_corruption}};
 	if (argc > 1) {
 		const auto found = cases.find(argv[1]);
 		if (found == cases.end()) { std::cerr << "no case " << argv[1] << '\n'; return 2; }

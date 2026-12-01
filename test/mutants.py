@@ -200,6 +200,14 @@ MUTANTS = {
         "if (!closing.empty()) { close_into_table(closing); }",
         "for (auto& record : closing) { std::vector<TurnRecord> one{record}; close_into_table(one); }",
         "journal_sync_seam_test", ["commit_closes"]),
+    # An owned append's peak counts the closed hard state no owned manifest carries.
+    "footprint-counts-closed": ("include/journal/journal.h",
+        "{{growth + maximum_owned_manifest_size, 1}", "{{growth + maximum_manifest_size, 1}",
+        "journal_journal_test", ["footprint_plans"]),
+    # An owned manifest carrying a closed hard state recovers instead of failing closed.
+    "owned-accepts-closed": ("include/journal/journal.h",
+        "\t\t\tif (!frontier_.closed.empty()) { throw Corruption(\"an owned manifest carries no closed hard state\"); }\n", "",
+        "journal_journal_test", ["checkpoint_corruption"]),
 }
 
 def main():

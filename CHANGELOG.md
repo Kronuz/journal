@@ -21,7 +21,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 - The manifest format carries the closed hard state: `KRNZJMC1` and `KRNZJMC2` replace
   `KRNZJMF1` and `KRNZJMF2`, which are refused (no reader for the old format). A manifest is 4
-  bytes longer plus its closed hard state, for owned journals too.
+  bytes longer plus its closed hard state, for owned journals too. Only a shared group's record
+  carries a closed hard state: an owned manifest that does is refused, and
+  `Journal::append_footprint(n)` grows by those 4 bytes, to `24 + n + 336`.
 
 - `Host::delete_group(group)` also deletes a released group: an open one no Store holds, whose
   records stay in the turn log after its last checkpoint (consensus's `Driver::leave`). The

@@ -130,7 +130,7 @@ public:
 	static MutationPlan append_footprint(std::size_t payload_bound) {
 		if (payload_bound > std::numeric_limits<std::uint32_t>::max()) { throw std::length_error("journal batch wire bound"); }
 		auto growth = std::uint64_t(batch_header_size) + payload_bound;
-		return {{growth + maximum_manifest_size, 1}, {growth, 0}, {}};
+		return {{growth + maximum_owned_manifest_size, 1}, {growth, 0}, {}};
 	}
 	MutationPlan append_plan(std::size_t payload_bound) const {
 		available();
@@ -260,10 +260,11 @@ public:
 			owner_->lock = io_.acquire_owner(false);
 			auto manifest = io_.open_existing(manifest_name);
 			auto manifest_length = manifest->size();
-			if (manifest_length < manifest_size || manifest_length > maximum_manifest_size) { throw Corruption("invalid manifest size"); }
-			std::array<char, maximum_manifest_size> raw{};
+			if (manifest_length < manifest_size || manifest_length > maximum_owned_manifest_size) { throw Corruption("invalid manifest size"); }
+			std::array<char, maximum_owned_manifest_size> raw{};
 			read_all(*manifest, 0, std::span<char>(raw.data(), static_cast<std::size_t>(manifest_length)));
 			frontier_ = decode_manifest(std::string_view(raw.data(), static_cast<std::size_t>(manifest_length)));
+			if (!frontier_.closed.empty()) { throw Corruption("an owned manifest carries no closed hard state"); }
 			data_ = io_.open_existing(data_name(frontier_));
 			auto size = data_->size();
 			if (size < frontier_.offset) { throw Corruption("journal shorter than durable frontier"); }
@@ -481,7 +482,9 @@ private:
 	// Each manifest's least size, with no closed hard state; it adds the closed state's bytes.
 	static constexpr std::size_t manifest_size = 56, file_header_size = 28, batch_header_size = 24;
 	static constexpr std::size_t manifest_v2_size = 112, file_header_v2_size = 60, maximum_dependencies = 8;
-	static constexpr std::size_t maximum_manifest_size = manifest_v2_size + maximum_closed + maximum_dependencies * 28;
+	// Only a shared group's record carries a closed hard state: an owned manifest file never does.
+	static constexpr std::size_t maximum_owned_manifest_size = manifest_v2_size + maximum_dependencies * 28;
+	static constexpr std::size_t maximum_manifest_size = maximum_owned_manifest_size + maximum_closed;
 	std::optional<std::shared_ptr<ArtifactOpen>> start_artifact_open(const PreparedArtifact& artifact, bool asynchronous) {
 		available();
 		if (!artifact.lease_ || artifact.lease_->owner != owner_) { throw std::invalid_argument("foreign or moved artifact preparation"); }
@@ -529,12 +532,12 @@ private:
 		for (const auto& artifact : frontier_.dependencies) { roots.push_back(artifact_name(artifact)); }
 		auto io = owner_->io_lifetime ? owner_->io_lifetime : std::shared_ptr<IO>(&io_, [](IO*) {});
 		auto operation = std::shared_ptr<ReclaimMutation>(new ReclaimMutation(std::move(io), owner_, frontier_.identity,
-			reclaim_cursor_, std::move(roots), budget, maximum_manifest_size, shared() ? reclaim_artifact_name : reclaim_name, reclaim_header_extent, owned_candidate_bytes));
+			reclaim_cursor_, std::move(roots), budget, maximum_owned_manifest_size, shared() ? reclaim_artifact_name : reclaim_name, reclaim_header_extent, owned_candidate_bytes));
 		reclaim_job_ = operation; return operation;
 	}
 	static std::size_t reclaim_header_extent(std::string_view name, std::uint64_t length) {
 		if (name.starts_with("manifest.pending-")) {
-			return length >= manifest_size && length <= maximum_manifest_size ? static_cast<std::size_t>(length) : 0;
+			return length >= manifest_size && length <= maximum_owned_manifest_size ? static_cast<std::size_t>(length) : 0;
 		}
 		if (name.starts_with("artifact-")) { return length >= 8 ? static_cast<std::size_t>(std::min<std::uint64_t>(length, detail::artifact_v1_header_size)) : 0; }
 		auto size = name.starts_with("generation-") ? file_header_v2_size : file_header_size;

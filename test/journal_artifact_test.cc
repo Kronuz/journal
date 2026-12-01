@@ -267,7 +267,7 @@ template <class Operation> void check_plan(Model& model, MutationPlan plan, Oper
 }
 }  // namespace
 void footprint_plans() {
-	check(Journal::append_footprint(5).peak == StorageResources{361, 1}, "format-only append bound is available before journal startup");
+	check(Journal::append_footprint(5).peak == StorageResources{365, 1}, "format-only append bound is available before journal startup");
 	if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
 		check(throws([] { Journal::append_footprint(static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1); }), "format-only planner rejects unrepresentable payloads without IO");
 	}
@@ -553,5 +553,13 @@ void checkpoint_corruption() {
 		std::string checksum; put32(checksum, crc32c(std::string_view(manifest).substr(0, manifest.size() - 4)));
 		manifest.replace(manifest.size() - 4, 4, checksum);
 		check(throws([&] { replay_checkpoint(malicious); }), "checksummed oversized artifact cannot overflow allocation or file offsets");
+	}
+	{
+		auto closed = baseline.clone(); auto& manifest = closed.visible.at("manifest")->visible;
+		std::string field; put32(field, 1); field += 'x';
+		manifest.replace(manifest.size() - 8, 4, field); // a closed hard state, with a valid frame CRC.
+		std::string checksum; put32(checksum, crc32c(std::string_view(manifest).substr(0, manifest.size() - 4)));
+		manifest.replace(manifest.size() - 4, 4, checksum);
+		check(throws([&] { replay_checkpoint(closed); }), "an owned manifest carrying a closed hard state fails closed");
 	}
 }

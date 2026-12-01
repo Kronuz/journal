@@ -30,6 +30,11 @@ batch follows them. The host's table entry takes the record at the group's last 
 `closed` is opaque, at most `Journal::maximum_closed` (64) bytes. A record with
 `sequence > base_sequence` must carry one; recovery refuses one that does not.
 
+Every manifest has the field: 4 bytes of length, then the closed hard state. Only a shared group's
+record carries a closed hard state, so an owned manifest file is at most 336 bytes (112 plus 8
+dependencies of 28) and recovery refuses one that carries any. `Journal::append_footprint(n)`,
+an owned append's peak, is `24 + n + 336` bytes: 365 for `n = 5`.
+
 ## Recovery takes the later hard state
 
 `Frontier::closed` reaches the consumer on every path a record takes: from the table (a reopen in
