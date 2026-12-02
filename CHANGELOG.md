@@ -10,6 +10,13 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
+- `Store::found(identity, sequence)`: a shared group's new incarnation whose first record is its
+  first publication. It takes the hold and table entry `create` takes and stages nothing; the
+  checkpoint published at `sequence` is the group's first record and single commit point, so a
+  power cut leaves the group absent (`GroupStatus::none`, its artifacts orphaned until the id's
+  next `create` or `found`) or whole. An append or close before it is refused. `store_found_test`
+  cuts every mutation of the path 18 ways
+  ([docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md#founding-a-group-whose-first-record-is-its-first-publication)).
 - `Host::flush_device()` forwards to `IO::flush_device()`, in any flush mode: `F_FULLFSYNC` on
   macOS, `syncfs` on Linux, a directory `fsync` on FreeBSD with no cache flush guaranteed on UFS. A
   failure reaches the caller as the IO throws it. `PrefixIO` forwards it too
@@ -25,6 +32,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- `Host::status` reads an open entry with no record, no table manifest and no holder as `none`:
+  a founding released before its publication is absent at once, as after a reopen. A bare
+  `create_group` with no record staged and no hold now reads `none` too.
 - `host_test` names faultfs operations with `op_name`, a `switch` over `fl::op`, instead of an
   array indexed by the enum: faultlab:0d1d33d inserts `op::flush_device` mid-enum, which read
   past the array under ASan.

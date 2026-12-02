@@ -371,6 +371,16 @@ public:
 			opened_ = true; inventory_.emplace(io_); return result;
 		} catch (...) { fence(); throw; }
 	}
+	// A shared group's new incarnation whose first record is its first publication
+	// (Journal::found): the frontier stands at `sequence`, and the first mutation is a
+	// publication at it. Appends and close before it are refused and change nothing.
+	Frontier found(Identity identity, std::uint64_t sequence) {
+		unopened();
+		try {
+			auto result = journal_->found(identity, sequence);
+			opened_ = true; inventory_.emplace(io_); return result;
+		} catch (...) { fence(); throw; }
+	}
 	template <class Replay, class Restore> Frontier recover(Replay replay, Restore restore) {
 		unopened();
 		try {

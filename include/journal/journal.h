@@ -227,7 +227,7 @@ public:
 
 	Frontier create(Identity identity) {
 		unused();
-		if (shared()) { return create_shared(identity); }
+		if (shared()) { return create_shared(identity, 0, false); }
 		try {
 			owner_->lock = io_.acquire_owner(true);
 			// Reserve the final metadata name exclusively. A damaged existing
@@ -244,6 +244,16 @@ public:
 			ready_ = true;
 			return frontier_;
 		} catch (...) { owner_->failed = true; throw; }
+	}
+	// A shared group's new incarnation whose first record is its first publication: the group's
+	// hold and table entry, as create takes them, and no record. The frontier stands at
+	// `sequence`; the checkpoint published at it is the group's first record and its single
+	// commit point, so a crash leaves the group absent or whole. Until it is staged, appends and
+	// close are refused (docs/mechanisms/group-lifetime.md, "Founding").
+	Frontier found(Identity identity, std::uint64_t sequence) {
+		unused();
+		if (!shared()) { throw std::logic_error("only a shared group is founded"); }
+		return create_shared(identity, sequence, true);
 	}
 
 	template <class Replay>
@@ -350,7 +360,9 @@ public:
 	std::uint64_t enqueue_turn(std::shared_ptr<IOOperation> operation, MutationToken token) {
 		if (!shared() || !turn_record_) { throw std::logic_error("no turn record staged"); }
 		auto record = std::move(*turn_record_); turn_record_.reset();
-		return turns_->stage(std::move(record), std::move(operation), token);
+		const auto sequence = turns_->stage(std::move(record), std::move(operation), token);
+		founding_ = false;  // only a checkpoint is staged while founding: the group's first record
+		return sequence;
 	}
 	TurnDriver* turns() const noexcept { return turns_; }
 	// A shared group leaves its loop: the host's table takes its last record, durable, and the
@@ -362,6 +374,7 @@ public:
 	void close(std::string_view closed = {}, Close mode = Close::now) {
 		writable();
 		if (!shared()) { throw std::logic_error("only a shared group closes"); }
+		if (founding_) { throw std::logic_error("a founded group's first record is its first publication"); }
 		if (closed.size() > maximum_closed) { throw std::invalid_argument("the closed hard state exceeds its bound"); }
 		if (frontier_.sequence != frontier_.base_sequence && closed.empty()) { throw std::logic_error("closing needs a checkpoint covering every batch, or a closed hard state superseding them"); }
 		if (turns_->sequence(group_) != record_sequence_) { throw std::logic_error("the group's last record is not durable yet"); }
@@ -382,6 +395,7 @@ private:
 		}
 		if (shared()) {
 			if (!asynchronous) { throw std::logic_error("a shared journal appends through its turn driver"); }
+			if (founding_) { throw std::logic_error("a founded group's first record is its first publication"); }
 			Frontier next = frontier_; ++next.sequence;
 			auto operation = std::shared_ptr<AppendMutation>(new AppendMutation(owned_backend(), owner_,
 				{owner_->mutation_identity, owner_->mutation_sequence + 1, 1}, AppendMutation::Turn{}));
@@ -576,18 +590,22 @@ private:
 		} catch (const Corruption&) { return false; }
 	}
 	std::shared_ptr<IO> owned_backend() const { return io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {}); }
-	// The group's first record names its identity, so a group recovers before its first
+	// create: the group's first record names its identity, so a group recovers before its first
 	// checkpoint; it rides the turn of the group's first batch. A group whose first turn was
-	// lost is created again, as a new incarnation.
-	Frontier create_shared(Identity identity) {
+	// lost is created again, as a new incarnation. found stages nothing: its first publication
+	// is the first record, staged as create's is, after the retired floor and covering nothing.
+	Frontier create_shared(Identity identity, std::uint64_t sequence, bool founding) {
 		try {
 			hold_ = host_->hold(group_);
 			host_->create_group(group_);
 			owner_->lock = io_.acquire_owner(false);
-			frontier_ = Frontier{}; frontier_.identity = identity;
+			frontier_ = Frontier{}; frontier_.identity = identity; frontier_.sequence = frontier_.base_sequence = sequence;
 			record_sequence_ = turns_->retired(group_);  // past a deleted incarnation's (Host::delete_group)
-			const auto covers = record_sequence_;  // the group's first record: nothing before it
-			turns_->stage(TurnRecord{group_, ++record_sequence_, TurnRecordKind::Checkpoint, encode_manifest(frontier_), covers});
+			founding_ = founding;
+			if (!founding_) {
+				const auto covers = record_sequence_;  // the group's first record: nothing before it
+				turns_->stage(TurnRecord{group_, ++record_sequence_, TurnRecordKind::Checkpoint, encode_manifest(frontier_), covers});
+			}
 			ready_ = true;
 			return frontier_;
 		} catch (...) { owner_->failed = true; throw; }
@@ -777,8 +795,9 @@ private:
 	TurnDriver* turns_ = nullptr;
 	std::uint64_t group_ = 0, record_sequence_ = 0;
 	std::optional<TurnRecord> turn_record_;  // staged by start_append or start_checkpoint
-	std::unique_ptr<Host::Hold> hold_;  // a shared group's, from create or recover until close or the journal's end
+	std::unique_ptr<Host::Hold> hold_;  // a shared group's, from create, found or recover until close or the journal's end
 	bool ready_ = false;
+	bool founding_ = false;  // found, until its first publication is staged
 };
 
 } // namespace kronuz::journal

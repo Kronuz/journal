@@ -134,6 +134,9 @@ public:
 		if (const auto* found = resident(group)) { return *found; }
 		return stored(group);
 	}
+	// An open entry is stored once its group has a record, in the log or staged, or while a Store
+	// holds the group it created or recovered: a founding (Store::found) released before its first
+	// record leaves the entry with none, as a crash would.
 	GroupStatus status(std::uint64_t group) const {
 		std::optional<GroupEntry> closed;
 		const auto* found = resident(group);
@@ -145,7 +148,7 @@ public:
 		auto& turns = drivers_.at(loop(group));
 		if (turns->lost(group)) { return GroupStatus::lost; }
 		if (found->bound) { return GroupStatus::bounded; }
-		return opened_[loop(group)].contains(group) || turns->has_group(group) || turns->holds(group) || !found->manifest.empty() ? GroupStatus::stored : GroupStatus::none;
+		return (opened_[loop(group)].contains(group) && holding(group)) || turns->has_group(group) || turns->holds(group) || !found->manifest.empty() ? GroupStatus::stored : GroupStatus::none;
 	}
 	// A bounded group's bound (GroupStatus::bounded), or 0.
 	std::uint64_t bound(std::uint64_t group) const {

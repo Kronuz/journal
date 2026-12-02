@@ -1,19 +1,20 @@
-> Status: CURRENT (2026-11-18) how a Host hands a group to one Store at a time and takes it back,
-> `Host::hold`, `Host::settle`, `TurnDriver::evict` and `TurnLog::live` in `include/journal/`.
+> Status: CURRENT (2026-12-01) how a Host hands a group to one Store at a time and takes it back,
+> `Host::hold`, `Host::settle`, `TurnDriver::evict` and `TurnLog::live` in `include/journal/`, and
+> how `Store::found` starts a group whose first record is its first publication.
 > Consumers: consensus's Driver (a group's Worker owns its Store) and Xapiand's index pool, which
 > evicts idle indexes and reopens them in the same process.
 > Format: unchanged (`RFTW0001`, `RJGT0001`); everything here is in memory.
 
 # A group's lifetime in a live Host
 
-A shared Store (`Store(Host&, group, ...)`) holds its group from its `create` or `recover` until it
-closes. Then the same Host can hand the group to a new Store, with exactly the records that were
+A shared Store (`Store(Host&, group, ...)`) holds its group from its `create`, `found` or `recover`
+until it closes. Then the same Host can hand the group to a new Store, with exactly the records that were
 durable, and without reopening the Host.
 
 ## The rule
 
-1. **One holder.** `create` and `recover` take the group's hold (`Host::hold`) before anything
-   else. While another Store holds it, they throw `std::system_error` with `EWOULDBLOCK`, as a held
+1. **One holder.** `create`, `found` and `recover` take the group's hold (`Host::hold`) before
+   anything else. While another Store holds it, they throw `std::system_error` with `EWOULDBLOCK`, as a held
    owner lock does, and change nothing. Busy is transient: the caller retries after the holder
    ends. After a failed `Store::close` the group is in doubt: that Store is fenced, and `create`
    and `recover` of the id in the same Host throw `std::system_error` with `EIO` until the Host
@@ -34,6 +35,66 @@ durable, and without reopening the Host.
    the table's checkpoint record. A group an earlier Store of this Host held and released reads
    its live records back from the log by position (`TurnLog::live`): its latest checkpoint record
    and every record after it, as a reopened Host would recover them.
+
+## Founding: a group whose first record is its first publication
+
+`Store::create` stages the group's first record at once: an empty checkpoint record naming its
+identity, written by the loop's next turn. A consumer that builds a new group from a capture
+(consensus's re-found) writes the capture's artifacts first and publishes them as the group's
+checkpoint; with `create`, a cut between the two turns reopens the group `stored` with only the
+empty record, which recovers as a fresh group at sequence 0. `Store::found(identity, sequence)`
+removes that window:
+
+1. **The same entry and hold, no record.** `found` takes the hold and a new incarnation's table
+   entry (`create_group`, which removes an earlier incarnation's artifacts first) exactly as
+   `create` does, and stages nothing. The frontier stands at `sequence`, with no checkpoint.
+2. **The first publication is the first record.** The caller reserves a replacement, writes the
+   application and bundle artifacts, and publishes at `sequence` (`publish` or
+   `begin_publication`, `expected_sequence == sequence`). The checkpoint record is staged as
+   `create`'s first record is: after the retired floor (`TurnDriver::retired`), covering nothing
+   (`covers` is the floor; [turn-seal](turn-seal.md) admits a new group's first record as a
+   checkpoint at any sequence). Its manifest is version 2, its `sequence` and `base_sequence` both
+   the founding sequence, so the group's first batch after it is `sequence + 1`.
+3. **One commit point.** That record's turn barrier is the only step that makes the group exist.
+   Before it the table holds an open entry with no record and no manifest, which a reopen reports
+   as `GroupStatus::none`; its artifacts are orphans, under serials the entry reserved durably
+   before naming them, and the id's next `create` or `found` removes them. After it the group
+   recovers whole.
+4. **Refusals.** `found` of an id that is stored, closed or lost throws `std::logic_error` ("the
+   group exists, is closed, or is lost") and changes nothing; of an id a live Store holds, or
+   whose records are unsettled, `std::system_error` with `EWOULDBLOCK`; on an owned Store,
+   `std::logic_error` ("only a shared group is founded"). Before the publication is staged, an
+   append and a close throw `std::logic_error` ("a founded group's first record is its first
+   publication"), and a publication at another sequence `std::invalid_argument`: none stages a
+   record or fences the Store, which can still publish.
+5. **A founding released before its publication is absent at once.** `Host::status` reads an open
+   entry as `stored` when its group has a record (recovered, in the log, or staged) or a table
+   manifest, or while a Store holds it; a released founding has none of these, so it reads `none`
+   in the same Host, as it would after a reopen, and `recover` refuses it.
+
+`store_found_test cut` cuts the power at every mutation of the found path, from three layouts (an
+id never used; a deleted earlier incarnation, whose records the log retired; a released founding,
+whose artifact is orphaned), and ends each cut 18 ways (16 crash seeds, the crash that keeps
+nothing unsynced, the one that keeps everything written). `store_found_test trace` names the
+operations:
+
+A cut at `k` lets the first `k` operations happen and fails the next.
+
+| Cut (fresh layout) | Step | The operation the cut fails | Reopen |
+|---|---|---|---|
+| 0-5 | the first artifact's serial block: the table commit of the new entry | remove, create, write, sync, replace, sync_directory | absent |
+| 6-12 | the application artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifact |
+| 13-14 | a neighbor's batch turn | write, sync | absent |
+| 15-21 | the bundle artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifacts |
+| 22 | the publication's turn | write | absent |
+| 23 | the turn's barrier, the commit point | sync | absent, or whole when the crash keeps the write |
+| 24 | none: the uncut run | | whole |
+
+The deleted layout has the same 24 operations; the released founding adds the removal of its
+artifact and a directory sync at `found` (cuts 0-1). Of 1,386 outcomes, 1,306 reopen absent and
+80 whole; every absent one founds again whole, leaving only its own two artifacts. The mutant
+`found-stages-first` (`test/mutants.py`: `found` stages the empty record as `create` does) reopens
+`stored` without the checkpoint from the first turn after `found` on, and fails the case.
 
 ## Release: what the Host keeps for a released group
 
