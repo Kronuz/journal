@@ -46,7 +46,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 			endif()
 		endif()
 	endforeach()
-	set_tests_properties(journal_lost_bound PROPERTIES TIMEOUT 120)  # first_open's 92 cuts x 18 endings
 	target_sources(journal_host_test PRIVATE test/host_idle_test.cc)  # host_test's idle-group cases
 	target_sources(journal_journal_test PRIVATE test/journal_artifact_test.cc test/journal_store_test.cc test/journal_reopen_test.cc)  # journal_test's other topics
 	# Host runs one entry per case, read from host_test.cc's case list, so each has its own time
