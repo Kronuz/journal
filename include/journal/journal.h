@@ -602,7 +602,7 @@ private:
 			frontier_ = Frontier{}; frontier_.identity = identity; frontier_.sequence = frontier_.base_sequence = sequence;
 			record_sequence_ = turns_->retired(group_);  // past a deleted incarnation's (Host::delete_group)
 			founding_ = founding;
-			if (!founding_) {
+			if (true) {
 				const auto covers = record_sequence_;  // the group's first record: nothing before it
 				turns_->stage(TurnRecord{group_, ++record_sequence_, TurnRecordKind::Checkpoint, encode_manifest(frontier_), covers});
 			}
