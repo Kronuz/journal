@@ -121,7 +121,7 @@ struct Node {
 // turns while the application artifact is written, a neighbor's batch commits between the two
 // artifacts, and the publication's turn is the founded group's first.
 // `phase` names each step as it ends (the trace case).
-j::Frontier found(Node& node, const std::function<void(const char*)>& phase = [](const char*) {}) {
+j::Frontier found(Node& node, const std::function<void(const char*)>& phase = [](const char*) {}, bool neighbor_turn = true) {
 	auto& store = node.fresh(founded);
 	store.found(identity(founded), sequence);
 	node.commit();
@@ -131,7 +131,7 @@ j::Frontier found(Node& node, const std::function<void(const char*)>& phase = []
 	store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, application); store.finish_artifact(*id);
 	node.commit();
 	phase("application artifact");
-	node.append(neighbor, "neighbor");
+	if (neighbor_turn) { node.append(neighbor, "neighbor"); }
 	phase("neighbor's batch");
 	store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, bundle); store.finish_artifact(*id);
 	node.commit();
@@ -265,6 +265,100 @@ void cut() {
 			}
 		}
 		std::cout << name << ": " << total << " mutations, " << (total + 1) * 18 << " outcomes: " << absent << " absent, " << stored << " stored; stored from cut " << first_stored << '\n';
+	}
+}
+
+// The re-found's journal half (strata's group_refound crash, the journal on a device of its own,
+// distinct ids): an old group closed at its checkpoint and the device flushed, then the old
+// group's delete and the found of another id, cut at every mutation in each flush mode, with and
+// without a neighbor's batch between the artifacts, each cut ended 18 ways. The founded group
+// reopens absent (status none) or whole by value, never lost or stored without its checkpoint;
+// the old group closed as it was or deleted; an absent group founds again whole.
+const std::uint64_t old_group = 5;
+fl::filesystem carried(bool plain, bool with_neighbor) {
+	fl::filesystem disk;
+	if (plain) { disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos); }
+	{
+		Node node(disk);
+		if (with_neighbor) { node.append(neighbor, "seed"); }
+		node.append(old_group, "old");
+		node.checkpoint(old_group, "old-bundle");
+		node.stores[old_group]->close(); node.stores.erase(old_group);
+		node.commit();
+		node.host->flush_device();
+	}
+	return disk.snapshot();
+}
+void carry(Node& node, bool with_neighbor) {
+	node.host->delete_group(old_group);
+	found(node, [](const char*) {}, with_neighbor);
+}
+void power() {
+	for (const bool plain : {false, true}) {
+		for (const bool with_neighbor : {false, true}) {
+			const std::string name = std::string(plain ? "plain" : "full") + (with_neighbor ? ", neighbor" : ", alone");
+			const auto base = carried(plain, with_neighbor);
+			std::optional<j::GroupEntry> old_entry;
+			{
+				fl::filesystem probe = base.snapshot();
+				Node node(probe);
+				old_entry = node.host->entry(old_group);
+			}
+			std::uint64_t total = 0;
+			{
+				fl::filesystem probe = base.snapshot();
+				Node node(probe);
+				const auto start = probe.mutations();
+				carry(node, with_neighbor);
+				total = probe.mutations() - start;
+			}
+			std::size_t absent = 0, stored = 0, failed_cuts = 0;
+			std::string failed_at;
+			for (std::uint64_t at = 0; at <= total; ++at) {
+				const auto before = failures;
+				for (int outcome = 0; outcome < 18; ++outcome) {
+					fl::filesystem disk = base.snapshot();
+					const auto where = name + ", cut at " + std::to_string(at) + " of " + std::to_string(total) + " outcome " + std::to_string(outcome) + ": ";
+					{
+						Node node(disk);
+						disk.power_off_after(at);
+						try { carry(node, with_neighbor); check(at == total, where + "only the uncut run founds"); }
+						catch (const std::exception& error) { check(disk.powered_off(), where + "only the power cut fails the run, which threw " + error.what()); }
+					}
+					fl::crash_policy policy{};
+					if (outcome == 16) { policy = {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}; }
+					if (outcome == 17) { policy = {fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh}; }
+					disk.crash(at * 7919 + 1 + static_cast<std::uint64_t>(outcome) * 104729, policy);
+					try {
+						Node node(disk);
+						const auto old_status = node.host->status(old_group);
+						check(old_status == j::GroupStatus::none || old_status == j::GroupStatus::closed, where + "the old group is closed or deleted, not status " + std::to_string(static_cast<int>(old_status)));
+						if (old_status == j::GroupStatus::closed) {
+							const auto entry = node.host->entry(old_group);
+							check(entry && entry->incarnation == old_entry->incarnation && entry->manifest == old_entry->manifest, where + "the old group stays closed at its checkpoint");
+						}
+						const auto status = node.host->status(founded);
+						if (status == j::GroupStatus::stored) {
+							++stored;
+							const auto state = node.recover(founded);
+							check(whole(state), where + "a stored founded group is whole: " + describe(state));
+							continue;
+						}
+						check(status == j::GroupStatus::none, where + "the founded group is absent or stored, not status " + std::to_string(static_cast<int>(status)));
+						if (status != j::GroupStatus::none) { continue; }
+						check(at < total, where + "the uncut run is never absent");
+						++absent;
+						if (node.host->status(old_group) == j::GroupStatus::closed) { node.host->delete_group(old_group); }
+						found(node, [](const char*) {}, with_neighbor);
+						node.stores.erase(founded);
+						const auto state = node.recover(founded);
+						check(whole(state), where + "an absent group founds again whole: " + describe(state));
+					} catch (const std::exception& error) { check(false, where + "the reopen threw " + error.what()); }
+				}
+				if (failures != before) { ++failed_cuts; failed_at += " " + std::to_string(at); }
+			}
+			std::cout << "power " << name << ": " << total << " mutations, " << (total + 1) * 18 << " outcomes: " << absent << " absent, " << stored << " stored; failing cuts:" << (failed_cuts ? failed_at : " none") << '\n';
+		}
 	}
 }
 
@@ -487,7 +581,7 @@ void failed_loop() {
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
-	const std::vector<std::pair<std::string, void (*)()>> cases{{"whole", founded_whole}, {"cut", cut}, {"refused", refused}, {"abandoned", abandoned}, {"failed_loop", failed_loop}, {"trace", trace}};
+	const std::vector<std::pair<std::string, void (*)()>> cases{{"whole", founded_whole}, {"cut", cut}, {"refused", refused}, {"abandoned", abandoned}, {"failed_loop", failed_loop}, {"power", power}, {"trace", trace}};
 	for (const auto& [name, run] : cases) {
 		if (only.empty() ? name == "trace" : only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }
