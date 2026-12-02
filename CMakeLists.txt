@@ -41,6 +41,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		if(NOT t STREQUAL "placement" AND NOT t STREQUAL "turn_seal" AND NOT t STREQUAL "host" AND NOT t STREQUAL "host_delete")
 			add_test(NAME journal_${t} COMMAND journal_${t}_test)
 			set_tests_properties(journal_${t} PROPERTIES TIMEOUT 30)
+			if(t STREQUAL "lost_bound")
+				set_tests_properties(journal_${t} PROPERTIES TIMEOUT 120)  # first_open: 92 cuts x 18 crash outcomes
+			endif()
 		endif()
 	endforeach()
 	target_sources(journal_host_test PRIVATE test/host_idle_test.cc)  # host_test's idle-group cases
