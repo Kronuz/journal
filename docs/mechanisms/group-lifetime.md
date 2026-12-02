@@ -69,8 +69,9 @@ removes that window:
    record or fences the Store, which can still publish.
 5. **A founding released before its publication is absent at once.** `Host::status` reads an open
    entry as `stored` when its group has a record (recovered, in the log, or staged) or a table
-   manifest, or while a Store holds it; a released founding has none of these, so it reads `none`
-   in the same Host, as it would after a reopen, and `recover` refuses it.
+   manifest, or while it is created or recovered and its hold has not ended. A released founding
+   has none of these, so it reads `none` in the same Host, as it would after a reopen, before
+   `settle` takes it, and `recover` refuses it.
 
 `store_found_test cut` cuts the power at every mutation of the found path, from three layouts (an
 id never used; a deleted earlier incarnation, whose records the log retired; a released founding,

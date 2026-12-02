@@ -32,9 +32,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
-- `Host::status` reads an open entry with no record, no table manifest and no holder as `none`:
-  a founding released before its publication is absent at once, as after a reopen. A bare
-  `create_group` with no record staged and no hold now reads `none` too.
+- `Host::status` reads a released group with no record and no table manifest as `none` at once,
+  before `settle` takes it: a founding released before its publication is absent, as after a
+  reopen. A created group not yet released still reads `stored`.
 - `host_test` names faultfs operations with `op_name`, a `switch` over `fl::op`, instead of an
   array indexed by the enum: faultlab:0d1d33d inserts `op::flush_device` mid-enum, which read
   past the array under ASan.

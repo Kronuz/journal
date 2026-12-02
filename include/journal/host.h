@@ -134,9 +134,9 @@ public:
 		if (const auto* found = resident(group)) { return *found; }
 		return stored(group);
 	}
-	// An open entry is stored once its group has a record, in the log or staged, or while a Store
-	// holds the group it created or recovered: a founding (Store::found) released before its first
-	// record leaves the entry with none, as a crash would.
+	// An open entry is stored once its group has a record (recovered, in the log or staged) or a
+	// table manifest, or while it is created or recovered and not released: a founding
+	// (Store::found) released before its first record reads none at once, as after a crash.
 	GroupStatus status(std::uint64_t group) const {
 		std::optional<GroupEntry> closed;
 		const auto* found = resident(group);
@@ -148,7 +148,7 @@ public:
 		auto& turns = drivers_.at(loop(group));
 		if (turns->lost(group)) { return GroupStatus::lost; }
 		if (found->bound) { return GroupStatus::bounded; }
-		return (opened_[loop(group)].contains(group) && holding(group)) || turns->has_group(group) || turns->holds(group) || !found->manifest.empty() ? GroupStatus::stored : GroupStatus::none;
+		return (opened_[loop(group)].contains(group) && !released(group)) || turns->has_group(group) || turns->holds(group) || !found->manifest.empty() ? GroupStatus::stored : GroupStatus::none;
 	}
 	// A bounded group's bound (GroupStatus::bounded), or 0.
 	std::uint64_t bound(std::uint64_t group) const {
@@ -242,6 +242,12 @@ public:
 		return std::unique_ptr<Hold>(new Hold(*this, group));
 	}
 	bool holding(std::uint64_t group) const { std::lock_guard lock(holds_mutex_); return holds_.contains(group); }
+	// The group's hold ended and settle has not yet taken it: it leaves opened_ there.
+	bool released(std::uint64_t group) const {
+		std::lock_guard lock(holds_mutex_);
+		const auto& ended = released_[loop(group)];
+		return !holds_.contains(group) && std::find(ended.begin(), ended.end(), group) != ended.end();
+	}
 	// Releases the loop's groups whose holds ended and whose records are settled: each leaves
 	// memory but not the log (TurnDriver::evict), so retention keeps every durable record and
 	// the next recover reads them back. On the loop; hold() runs it first.
