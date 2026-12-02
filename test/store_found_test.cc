@@ -26,7 +26,8 @@
 // each cut ended 18 ways, reopens it absent or whole, never stored without its checkpoint; a
 // found of an id that exists, an append or close before the publication, and a publication at
 // another sequence are refused and leave nothing; a founding released before its publication is
-// absent at once. `store_found_test [case]`.
+// absent at once; on a loop whose turn failed, a found, create, close or delete of a group is
+// refused with EIO and a park parks nothing. `store_found_test [case]`.
 #include "faultlab/faultfs.h"
 #include "journal/store.h"
 #include <algorithm>
@@ -399,11 +400,94 @@ void abandoned() {
 	node.stores.erase(founded);
 	check(whole(node.recover(founded)), "the id founds again whole");
 }
+
+// A failed loop: the publication's turn, which also carries a neighbor's batch, fails at its
+// barrier after its bytes are durable, so both records may be on disk past sequence(). Until the
+// host reopens, every transition that acts on the loop's view of a group is refused with EIO
+// (found, create, close, delete) or skips it (park), and changes nothing. A plain reopen and a
+// crash that keeps only synced bytes each find the founded group whole and the neighbor at its
+// checkpoint.
+void failed_loop() {
+	const std::string neighbor_bundle = "neighbor-bundle";
+	for (const bool crash : {false, true}) {
+		const std::string where = crash ? "durable-only crash: " : "plain reopen: ";
+		fl::filesystem disk;
+		std::set<std::string> founded_artifacts, neighbor_artifacts;
+		{
+			Node node(disk);
+			node.append(neighbor, "seed");
+			node.checkpoint(neighbor, neighbor_bundle);
+			auto& store = node.fresh(founded);
+			store.found(identity(founded), sequence);
+			node.commit(); node.ready(store);
+			auto id = store.reserve_replacement(1024, 1u << 20);
+			store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, application); store.finish_artifact(*id);
+			store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, bundle); store.finish_artifact(*id);
+			node.commit();
+			founded_artifacts = node.artifacts(founded); neighbor_artifacts = node.artifacts(neighbor);
+			auto& other = *node.stores[neighbor];
+			auto publication = store.begin_publication(*id, sequence);
+			auto batch = other.begin_append(std::move(*other.reserve_append(j::AdmissionClass::Normal, 6)), "failed");
+			auto& turns = node.host->driver(0);
+			disk.add_fault(fl::fault{fl::op::sync, 1, EIO, true});
+			try { node.commit(); } catch (const std::exception&) {}
+			disk.clear_faults();
+			bool failed = false, batch_failed = false;
+			try { publication->result(); } catch (const std::exception&) { failed = true; }
+			try { batch->result(); } catch (const std::exception&) { batch_failed = true; }
+			check(failed && batch_failed && turns.failed(), where + "the turn's barrier fails both records and the loop");
+			publication.reset(); batch.reset();
+			node.stores.clear();
+			check(!node.host->holding(founded) && !node.host->holding(neighbor) && !turns.staged(founded) && !turns.staged(neighbor), where + "both groups are released with nothing staged");
+			const auto eio = [](const std::system_error& error) { return error.code() == std::error_code(EIO, std::generic_category()); };
+			const auto before = disk.mutations();
+			for (const bool founding : {true, false}) {
+				auto& again = node.fresh(founded);
+				bool refused = false;
+				try { if (founding) { again.found(identity(founded), sequence); } else { again.create(identity(founded)); } }
+				catch (const std::system_error& error) { refused = eio(error); }
+				catch (const std::exception&) {}
+				check(refused && again.fenced(), where + (founding ? "found" : "create") + " of the id on the failed loop is refused with EIO");
+				node.stores.erase(founded);
+			}
+			const auto live = turns.log().peek(neighbor);  // the neighbor's acknowledged checkpoint
+			check(live.size() == 1, where + "the neighbor's live record is its checkpoint");
+			std::size_t parked = 1;
+			try { parked = node.host->park(0); } catch (const std::exception&) {}
+			check(parked == 0, where + "the failed loop parks nothing");
+			bool close_refused = false;
+			try { node.host->close_group(neighbor, live.back().sequence, live.back().payload); }
+			catch (const std::system_error& error) { close_refused = eio(error); }
+			catch (const std::exception&) {}
+			check(close_refused, where + "a close on the failed loop is refused with EIO");
+			bool delete_refused = false;
+			try { node.host->delete_group(neighbor); }
+			catch (const std::system_error& error) { delete_refused = eio(error); }
+			catch (const std::exception&) {}
+			check(delete_refused, where + "a delete on the failed loop is refused with EIO");
+			check(disk.mutations() == before && node.artifacts(founded) == founded_artifacts && node.artifacts(neighbor) == neighbor_artifacts,
+				where + "the refusals change nothing on disk; the failed publication's artifacts stay");
+		}
+		if (crash) { disk.crash(1, {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}); }
+		for (int reopen = 0; reopen < 2; ++reopen) {
+			try {
+				Node node(disk);
+				const auto status = node.host->status(founded), other = node.host->status(neighbor);
+				check(status == j::GroupStatus::stored && other == j::GroupStatus::stored, where + "both groups are stored after reopen " + std::to_string(reopen) + ": founded " + std::to_string(static_cast<int>(status)) + ", neighbor " + std::to_string(static_cast<int>(other)));
+				const auto state = node.recover(founded);
+				check(whole(state) && node.artifacts(founded) == founded_artifacts, where + "the founded group recovers whole: " + describe(state));
+				const auto kept = node.recover(neighbor);
+				check(kept.bundle == neighbor_bundle && (kept.batches.empty() || kept.batches == std::vector<std::string>{"failed"}),
+					where + "the neighbor recovers its checkpoint, then the failed batch or nothing: bundle '" + kept.bundle + "', " + std::to_string(kept.batches.size()) + " batches");
+			} catch (const std::exception& error) { check(false, where + "reopen " + std::to_string(reopen) + " threw " + error.what()); }
+		}
+	}
+}
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
-	const std::vector<std::pair<std::string, void (*)()>> cases{{"whole", founded_whole}, {"cut", cut}, {"refused", refused}, {"abandoned", abandoned}, {"trace", trace}};
+	const std::vector<std::pair<std::string, void (*)()>> cases{{"whole", founded_whole}, {"cut", cut}, {"refused", refused}, {"abandoned", abandoned}, {"failed_loop", failed_loop}, {"trace", trace}};
 	for (const auto& [name, run] : cases) {
 		if (only.empty() ? name == "trace" : only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

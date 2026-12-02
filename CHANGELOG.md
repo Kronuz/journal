@@ -34,7 +34,15 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 - `Host::status` reads a released group with no record and no table manifest as `none` at once,
   before `settle` takes it: a founding released before its publication is absent, as after a
-  reopen. A created group not yet released still reads `stored`.
+  reopen. A created group not yet released still reads `stored`; one whose first turn failed
+  reads `none` after its release, until the Host reopens.
+- On a loop whose turn failed, `Store::create` and `Store::found` throw `std::system_error` with
+  `EIO` before removing any artifact, `Host::close_group` throws the same and writes nothing, and
+  `Host::park` parks nothing, as `Host::delete_group` already did: the failed turn's records may
+  be durable past what the loop acknowledged. Before, a `found` retried after a failed
+  publication removed that publication's artifacts, which the reopen then named, and a park
+  closed a group behind its failed batch, which the reopen then lost
+  ([docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md), rule 5).
 - `host_test` names faultfs operations with `op_name`, a `switch` over `fl::op`, instead of an
   array indexed by the enum: faultlab:0d1d33d inserts `op::flush_device` mid-enum, which read
   past the array under ASan.

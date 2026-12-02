@@ -30,6 +30,15 @@ durable, and without reopening the Host.
    record is staged leaves such a record with no operation behind it). Once the turn completes,
    those records are durable and the next Store recovers them; a failed turn fails the driver,
    and the group recovers when the Host reopens.
+5. **A failed loop changes no group until the Host reopens.** A turn whose write or barrier fails
+   fails its loop's driver, and its records may be durable past what the loop acknowledged
+   (`sequence()`), so the loop's view of each group may be behind the disk: `status` may read
+   `none` for a group whose first record is on disk. On that loop `create` and `found` throw
+   `std::system_error` with `EIO` before removing anything, `Host::close_group` and
+   `Host::delete_group` (as [host-delete](host-delete.md) states) throw the same and write
+   nothing, and `Host::park` parks nothing. A reopened Host reads which records the disk kept.
+   `store_found_test failed_loop` fails a publication's barrier after its bytes are durable and
+   checks each refusal, then that both reopens find every group whole.
 4. **What a recover reads.** A group the Host's open recovered and no Store has held since reads
    the records the open kept (`TurnDriver::records`). A group closed into the table restarts from
    the table's checkpoint record. A group an earlier Store of this Host held and released reads
@@ -58,15 +67,18 @@ removes that window:
 3. **One commit point.** That record's turn barrier is the only step that makes the group exist.
    Before it the table holds an open entry with no record and no manifest, which a reopen reports
    as `GroupStatus::none`; its artifacts are orphans, under serials the entry reserved durably
-   before naming them, and the id's next `create` or `found` removes them. After it the group
-   recovers whole.
+   before naming them, and the id's next `create` or `found` (or `delete_group`) removes them.
+   After it the group recovers whole. When the open finds damage anywhere in the log, it loses
+   every open entry it holds no record of, so a founding whose entry is durable reopens `lost`
+   instead, its artifacts removed and its id refused, as a created group whose first turn was lost
+   does.
 4. **Refusals.** `found` of an id that is stored, closed or lost throws `std::logic_error` ("the
    group exists, is closed, or is lost") and changes nothing; of an id a live Store holds, or
    whose records are unsettled, `std::system_error` with `EWOULDBLOCK`; on an owned Store,
-   `std::logic_error` ("only a shared group is founded"). Before the publication is staged, an
-   append and a close throw `std::logic_error` ("a founded group's first record is its first
-   publication"), and a publication at another sequence `std::invalid_argument`: none stages a
-   record or fences the Store, which can still publish.
+   `std::logic_error` ("only a shared group is founded"); on a failed loop, `EIO` (the rule's
+   item 5). Before the publication is staged, an append and a close throw `std::logic_error` ("a
+   founded group's first record is its first publication"), and a publication at another sequence
+   `std::invalid_argument`: none stages a record or fences the Store, which can still publish.
 5. **A founding released before its publication is absent at once.** `Host::status` reads an open
    entry as `stored` when its group has a record (recovered, in the log, or staged) or a table
    manifest, or while it is created or recovered and its hold has not ended. A released founding

@@ -237,6 +237,15 @@ MUTANTS = {
     "found-stages-first": ("include/journal/journal.h",
         "\t\t\tif (!founding_) {", "\t\t\tif (true) {",
         "journal_store_found_test", ["cut"]),
+    # create_group on a failed loop: a found retried after a failed publication removes the
+    # artifacts its durable record names.
+    "create-on-failed-loop": ("include/journal/host.h",
+        "\t\tif (driver_of(group).failed()) { throw std::system_error(EIO, std::generic_category(), \"the group's loop failed: it is created once the host reopens\"); }\n", "",
+        "journal_store_found_test", ["failed_loop"]),
+    # park on a failed loop: a group closes into the table behind its failed batch, and is lost.
+    "park-on-failed-loop": ("include/journal/host.h",
+        "\t\tif (turns.failed()) { return 0; }", "",
+        "journal_store_found_test", ["failed_loop"]),
 }
 
 def main():

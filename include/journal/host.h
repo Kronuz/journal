@@ -276,6 +276,8 @@ public:
 	// named by an undurable block. It keeps a deleted incarnation's floor (base): its records
 	// follow that incarnation's in the log, from TurnDriver::retired on.
 	void create_group(std::uint64_t group) {
+		// A failed turn's records may be durable past sequence(), so status() may read none.
+		if (driver_of(group).failed()) { throw std::system_error(EIO, std::generic_category(), "the group's loop failed: it is created once the host reopens"); }
 		if (status(group) != GroupStatus::none) { throw std::logic_error("the group exists, is closed, or is lost"); }
 		load(group);
 		auto& entry = shards_[host_detail::slot(group)][group];
@@ -304,6 +306,8 @@ public:
 	void close_group(std::uint64_t group, std::uint64_t sequence, std::string manifest, Close mode = Close::now) {
 		const auto base = held(group, GroupState::open).base;
 		auto& turns = driver_of(group);
+		// A failed turn's records may be durable past sequence(): a close at it would drop them.
+		if (turns.failed()) { throw std::system_error(EIO, std::generic_category(), "the group's loop failed: it closes once the host reopens"); }
 		if (turns.staged(group)) { throw std::logic_error("the group has records staged or in flight"); }
 		if (sequence < std::max(base, turns.sequence(group))) {
 			throw std::logic_error("a close behind the group's last acknowledged record");
@@ -372,6 +376,7 @@ public:
 	std::size_t park(std::uint32_t at) {
 		settle(at);
 		auto& turns = driver(at);
+		if (turns.failed()) { return 0; }  // as close_group: a failed turn's records may be past the parked one
 		std::vector<TurnRecord> parking;
 		for (auto group : turns.log().idle()) {
 			if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }
