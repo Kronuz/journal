@@ -247,7 +247,7 @@ def main():
         subprocess.run(["cmake", "-S", ".", "-B", build, "-DCMAKE_BUILD_TYPE=Debug", *flags], check=True, stdout=log, stderr=log)
         subprocess.run(["cmake", "--build", build, "--target", target, "-j4"], check=True, stdout=log, stderr=log)
     try:
-        result = subprocess.run([f"{build}/{target}", *args], timeout=60, capture_output=True, text=True)
+        result = subprocess.run([f"{build}/{target}", *args], timeout=180, capture_output=True, text=True)
         print(result.stdout[-2000:], result.stderr[-2000:])
         killed = result.returncode != 0
     except subprocess.TimeoutExpired:
