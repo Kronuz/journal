@@ -180,6 +180,7 @@ public:
 		model_.after(); return result;
 	}
 	void sync_directory() override { model_.before(); model_.durable = model_.visible; model_.after(); }
+	void flush_device() override { throw std::logic_error("unused"); }
 private:
 	struct Cursor final : DirectoryCursor {
 		explicit Cursor(Model& model) : model_(model) {}

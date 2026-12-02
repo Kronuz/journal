@@ -1184,12 +1184,31 @@ void staged_crash() {
 	std::cout << "staged_crash: " << points << " points, " << closed << " groups recovered closed, " << open << " open\n";
 	check(closed > 0 && open > 0, "the faults leave groups closed and groups open");
 }
+// Host::flush_device reaches IO::flush_device once per call, never the other syncs, and a failure
+// propagates to the caller; the next call flushes again.
+void flush_device() {
+	fl::filesystem disk;
+	Node node(disk);
+	const auto before = node.io->names.size();
+	check(node.io->flushes == 0, "a host that has not been asked flushes no device");
+	node.host->flush_device();
+	check(node.io->flushes == 1, "one Host::flush_device is one IO::flush_device");
+	node.host->flush_device(); node.host->flush_device();
+	check(node.io->flushes == 3, "each Host::flush_device is its own IO::flush_device");
+	check(node.io->names.size() == before, "a device flush opens, creates and removes no name");
+	node.io->flush_fails = true;
+	bool threw = false;
+	try { node.host->flush_device(); } catch (const std::system_error& e) { threw = e.code() == std::error_code(EIO, std::generic_category()); }
+	check(threw && node.io->flushes == 4 && !node.io->flush_fails, "a failed device flush reaches the caller with its errno");
+	node.host->flush_device();
+	check(node.io->flushes == 5, "a flush after a failure flushes again");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases{
-		{"names", names}, {"reclaim_isolation", reclaim_isolation}, {"census", census},
+		{"flush_device", flush_device}, {"names", names}, {"reclaim_isolation", reclaim_isolation}, {"census", census},
 		{"closed_reopen", closed_reopen}, {"recreate", recreate}, {"failed_close", failed_close}, {"failed_reopen", failed_reopen}, {"close_in_doubt", close_in_doubt}, {"failed_close_crash", failed_close_crash}, {"loop_slots", loop_slots}, {"close_behind", close_behind},
 		{"sealer_close", sealer_close}, {"sealer_close_crash", sealer_close_crash}, {"second_recovery", second_recovery}, {"lock", lock}, {"view_sweep", view_sweep}, {"closed_view", closed_view},
 		{"loop_views", loop_views}, {"loop_handoff", loop_handoff}, {"handoff_close", handoff_close}, {"handoff_scope", handoff_scope},

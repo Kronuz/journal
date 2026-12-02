@@ -10,6 +10,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
+- `Host::flush_device()` flushes the host's device cache now, in any flush mode, by forwarding to
+  `IO::flush_device()`; a failure reaches the caller as the IO throws it. `PrefixIO` forwards it too
+  ([docs/mechanisms/sync-mode.md](docs/mechanisms/sync-mode.md)).
 - `Store::close(closed, mode)`: a shared group closes into the table over batches of hard state
   only when `closed`, the caller's closed hard state (at most 64 opaque bytes), supersedes them;
   the record carries it as `Frontier::closed`, and every recovery returns it for the consumer's

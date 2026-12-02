@@ -11,7 +11,7 @@ set(TASK_ASIO OFF)
 # completion::task: completion_ref, InlineCompletion and HeldCompletion over task.hh.
 set(COMPLETION_TASK ON)
 set(COMPLETION_ASIO OFF)
-FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 834bbbd42b1a35cadd76f924b776d662d64bb53d)
+FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9dc82d7dfce59bd8522e0a6ae9f8b9d9ba1e8294)
 # Fixed-vector reservation accounting shared with managed local storage.
 FetchContent_Declare(allocators GIT_REPOSITORY https://github.com/Kronuz/allocators.git GIT_TAG 51da477219510c1aed1eb395099e644493304841)
 # CRC-32C: one implementation, header-only, no dependencies.

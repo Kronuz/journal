@@ -123,6 +123,7 @@ public:
 	std::unique_ptr<DirectoryCursor> scan_directory() override { heap::Off off; return io_->scan_directory(); }
 	std::optional<EntryFootprint> entry_footprint(std::string_view name) override { heap::Off off; return io_->entry_footprint(name); }
 	void sync_directory() override { heap::Off off; namespace_barriers += std::exchange(unordered_, false); io_->sync_directory(); }
+	void flush_device() override { io_->flush_device(); }
 	// Directory syncs that follow a removal or replacement; an ordering point is one here.
 	std::size_t namespace_barriers = 0;
 protected:

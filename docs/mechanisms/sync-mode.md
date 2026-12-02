@@ -32,6 +32,17 @@ FreeBSD makes `fsync` everywhere, in both modes, and its AIO backend issues the 
 itself. Each `PosixFile` copies its backend's mode when it opens, so the queue worker's direct
 `File::sync_data`, which no `IO` wrapper sees, follows the mode too.
 
+## Flushing the device on demand
+
+`Host::flush_device()` forwards to `IO::flush_device()`, completion's device cache flush, in any
+mode: plain included, where it is the one call that reaches the drive's cache. A consumer whose
+promise must survive a power loss although its syncs are plain (Xapiand's strata flushes the
+journal's device before the commit point that names it) calls it after the writes the promise
+covers; it orders nothing against other syncs. It is synchronous and the journal adds nothing to
+it: the IO's failure (`std::system_error` from `PosixIO`) reaches the caller, and the host's state
+is unchanged. `PrefixIO`, the per-group and per-loop views, forwards it too. Test:
+`journal_host_test flush_device` counts one `IO::flush_device` per call and propagates an `EIO`.
+
 ## What survives
 
 | Event | full | plain |

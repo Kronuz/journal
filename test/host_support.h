@@ -66,7 +66,7 @@ j::Identity identity(std::uint64_t group) { j::Identity id{'G'}; for (unsigned i
 class RecordingIO final : public j::IO {
 public:
 	explicit RecordingIO(std::shared_ptr<j::IO> io) : io_(std::move(io)) {}
-	std::vector<std::string> names; std::size_t scans = 0; std::optional<j::OwnerLockMode> lock_mode; bool full = false, sync_fails = false; std::string stat_fails;
+	std::vector<std::string> names; std::size_t scans = 0; std::optional<j::OwnerLockMode> lock_mode; std::size_t flushes = 0; bool full = false, sync_fails = false, flush_fails = false; std::string stat_fails;
 	std::unique_ptr<j::OwnerLock> acquire_owner(bool create) override { return io_->acquire_owner(create); }
 	void open_existing_read_only_into(std::string_view name, j::File& file) override { note(name); io_->open_existing_read_only_into(name, file); }
 	bool open_reclaim_candidate_read_only_into(std::string_view name, j::File& file) override { note(name); return io_->open_reclaim_candidate_read_only_into(name, file); }
@@ -90,6 +90,11 @@ public:
 	void sync_directory() override {
 		if (sync_fails) { sync_fails = false; throw std::system_error(EIO, std::generic_category(), "the directory sync failed"); }
 		io_->sync_directory();
+	}
+	void flush_device() override {
+		++flushes;
+		if (flush_fails) { flush_fails = false; throw std::system_error(EIO, std::generic_category(), "the device flush failed"); }
+		io_->flush_device();
 	}
 protected:
 	std::unique_ptr<j::OwnerLock> lock_owner(const j::OwnerLockOptions& options) override { lock_mode = options.mode; return io_->acquire_owner(options); }

@@ -83,6 +83,7 @@ public:
 	std::optional<j::EntryFootprint> entry_footprint(std::string_view name) override { return io_->entry_footprint(name); }
 	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { return wrap(io_->open_reclaim_candidate(name)); }
 	void sync_directory() override { ++counts.directory; if (!skip_) { io_->sync_directory(); } }
+	void flush_device() override { io_->flush_device(); }
 	void sync_files(std::span<j::File* const> files) override {
 		++counts.seam_calls;
 		for (auto* file : files) { ++counts.seam; if (!skip_) { static_cast<CountedFile&>(*file).inner->sync(); } }

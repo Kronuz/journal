@@ -79,6 +79,7 @@ public:
 	std::optional<EntryInspection> inspect_entry(std::string_view name) override { return io_->inspect_entry(path(name)); }
 	std::unique_ptr<File> open_reclaim_candidate(std::string_view name) override { return io_->open_reclaim_candidate(path(name)); }
 	void sync_directory() override { io_->sync_directory(); }
+	void flush_device() override { io_->flush_device(); }
 	void sync_files(std::span<File* const> files) override { io_->sync_files(files); }
 	void sync_data_files(std::span<File* const> files) override { io_->sync_data_files(files); }
 	void sync_files_and_directory(std::span<File* const> files) override { io_->sync_files_and_directory(files); }
@@ -114,6 +115,10 @@ public:
 	TurnDriver& driver(std::uint32_t loop) { return *drivers_.at(loop); }
 	TurnDriver& driver_of(std::uint64_t group) { return driver(loop(group)); }
 	IO& io() noexcept { return *io_; }
+	// Flushes the host's device cache now, in any flush mode (`IO::flush_device`): a caller whose
+	// promise must survive a power loss although its syncs are plain calls it after the writes the
+	// promise covers. Synchronous; a failure throws what the IO throws.
+	void flush_device() { io_->flush_device(); }
 	// Hands the loop's range table to the calling thread, for a caller that serializes the loop
 	// itself (strata's turn mutex): that serialization orders this after the old owner's last table
 	// call. Debug builds then check the loop's table calls against this thread.

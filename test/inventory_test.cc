@@ -48,6 +48,7 @@ public:
 	void replace(std::string_view, std::string_view) override { throw std::logic_error("unexpected mutation"); }
 	void remove(std::string_view) override { throw std::logic_error("unexpected mutation"); }
 	void sync_directory() override { throw std::logic_error("unexpected mutation"); }
+	void flush_device() override { throw std::logic_error("unexpected mutation"); }
 	std::optional<EntryFootprint> entry_footprint(std::string_view) override {
 		++inspected; if (fail) { throw std::runtime_error("stat failure"); }
 		return missing ? std::nullopt : std::optional{footprint};
