@@ -19,7 +19,8 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   turn flushes before its write and after its barrier (`TurnDriver::stage(..., flush)`): four
   device flushes per found, measured in
   [docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md#cost).
-  `store_found_test power` cuts the re-found's journal half in both modes.
+  `store_found_test power` and `power_one` cut the re-found's journal half in both modes, on
+  two devices and on one, with distinct and equal ids.
 
 ## 2026-12-01
 

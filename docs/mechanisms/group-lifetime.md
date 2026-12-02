@@ -126,18 +126,27 @@ artifact and a directory sync at `found` (cuts 0-1). Of 1,602 outcomes, 1,457 re
 `found-stages-first` (`test/mutants.py`: `found` stages the empty record as `create` does) reopens
 `stored` without the checkpoint from the first turn after `found` on, and fails the case.
 
-`store_found_test power` runs the re-found's journal half (strata's `group_refound` crash with
-the journal on a device of its own and distinct ids): an old group closed at its checkpoint and
-the device flushed, then its `delete_group` and the found of another id, with and without a
-neighbor's batch between the artifacts. It cuts every one of the 43 mutations in each flush mode
-and ends each cut 18 ways:
+`store_found_test power` and `power_one` run the re-found's journal half (strata's
+`group_refound` crash): an old group closed at its checkpoint and the device flushed, then its
+`delete_group` and the found, with and without a neighbor's batch between the artifacts and after
+the found, the old id distinct from the founded one or equal to it. `power` puts the journal on a
+device of its own, which nothing else flushes (strata's two devices); `power_one` shares the
+device with strata's index, so the run is strata's whole re-found: the marker written and the
+device flushed, the delete and the found, then the device flushed and the marker removed. Each
+cuts every mutation in each flush mode and ends each cut 18 ways. The table lists distinct ids;
+equal ids give the same mutations and whole counts, and absent counts lower by the torn ones,
+which there are the founded id's own (663, 706, 762 and 807 in plain mode):
 
-| Mode | Neighbor | Outcomes | Absent | Whole | Old group torn by its delete |
-|---|---|---|---|---|---|
-| full | no | 792 | 710 | 82 | 0 |
-| full | yes | 792 | 749 | 43 | 0 |
-| plain | no | 792 | 720 | 72 | 57 |
-| plain | yes | 792 | 763 | 29 | 57 |
+| Devices | Mode | Neighbor | Mutations | Outcomes | Absent | Whole | Torn by the delete |
+|---|---|---|---|---|---|---|---|
+| two | full | no | 43 | 792 | 710 | 82 | 0 |
+| two | full | yes | 45 | 828 | 749 | 79 | 0 |
+| two | plain | no | 43 | 792 | 720 | 72 | 57 |
+| two | plain | yes | 45 | 828 | 763 | 65 | 57 |
+| one | full | no | 52 | 954 | 817 | 137 | 0 |
+| one | full | yes | 54 | 990 | 857 | 133 | 0 |
+| one | plain | no | 52 | 954 | 824 | 130 | 62 |
+| one | plain | yes | 54 | 990 | 869 | 121 | 62 |
 
 In plain mode without the flushes (the parent commit), 412 checks of the founded group failed
 between cuts 5 and 39 of 39: the founded id reopened
@@ -145,10 +154,18 @@ between cuts 5 and 39 of 39: the founded id reopened
 (`create: File exists`, their entry's rename lost while their names survived), a recover found a
 publication record without its artifacts, and the uncut run reopened absent (nothing flushed
 after it returned). With them every outcome is absent or whole by value, and the uncut run is
-whole. The old group's column is the delete's own plain-mode outcome, not the found's: a cut
-between `delete_group`'s table commit and the found's first device flush may keep that shard's
-rename over torn bytes, which loses every group of its slot; the case admits it only before the
-found's first flush, which settles it.
+whole. On one device the marker's flush and the final one do not stand in for the found's: they
+settle what precedes the delete and what the found left, not the order of the found's own steps.
+
+The last column is the delete's own plain-mode outcome, not the found's: a cut between
+`delete_group`'s table commit and the found's first device flush may keep that shard's rename
+over torn bytes, which loses every group of its slot (the old id reads `lost`, its entry
+incarnation 0). The cases admit it only before the found's first flush, which settles it, and
+only in plain mode. With equal ids the torn id is the one the found takes, so the re-found leaves
+the host without it under strata's marker: `store_found_test delete_tear` runs the equal ids in
+plain mode without admitting the tear and fails at cuts 5-19 of 43 (two devices) and 11-25 of
+52 (one device), 119 checks. ctest expects it to fail until `Host::delete_group`'s commit orders
+its shard (journal-delete-power-atomic).
 
 ## Release: what the Host keeps for a released group
 
