@@ -418,15 +418,23 @@ void first_open() {
 		check(total > 0, "the open writes");
 		std::cout << damaged << ": " << total << " cuts, uncut " << describe(reference) << '\n';
 		for (std::uint64_t cut = 0; cut < total; ++cut) {
-			fl::filesystem disk = base->snapshot();
-			disk.power_off_after(cut);
-			try { open(disk); } catch (const std::exception&) {}
-			disk.crash(cut * 7919 + 1);
-			const auto at = damaged + ", cut at " + std::to_string(cut) + " of " + std::to_string(total) + ": ";
-			for (int reopen = 0; reopen < 2; ++reopen) {
-				auto host = open(disk);
-				const auto after = verdict(*host);
-				check(after == reference, at + describe(after) + ", uncut " + describe(reference));
+			// Every cut ended 18 ways: 16 crash seeds, the crash that keeps nothing unsynced and the
+			// one that keeps everything written.
+			for (int outcome = 0; outcome < 18; ++outcome) {
+				fl::filesystem disk = base->snapshot();
+				disk.power_off_after(cut);
+				try { open(disk); } catch (const std::exception&) {}
+				fl::crash_policy policy{};
+				if (outcome == 16) { policy = {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}; }
+				if (outcome == 17) { policy = {fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh}; }
+				disk.crash(cut * 7919 + 1 + outcome * 104729, policy);
+				const auto at = damaged + ", cut at " + std::to_string(cut) + " of " + std::to_string(total) + " outcome " + std::to_string(outcome) + ": ";
+				// A second reopen, which must agree, on every sixth seed and the two policy crashes.
+				for (int reopen = 0; reopen < (outcome % 6 == 0 || outcome >= 16 ? 2 : 1); ++reopen) {
+					auto host = open(disk);
+					const auto after = verdict(*host);
+					check(after == reference, at + describe(after) + ", uncut " + describe(reference));
+				}
 			}
 		}
 	}

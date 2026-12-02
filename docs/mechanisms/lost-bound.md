@@ -56,6 +56,37 @@ turns past the open's kept turn no longer name anything; the table already holds
 loss. Power cuts at every mutation of that first open (`lost_bound_test first_open`) reopen to the
 uncut open's bounds and losses at every cut.
 
+### The first open's cuts
+
+`lost_bound_test first_open` cuts the power at every mutation of the first open after the damage
+and reopens. The mutations of the "both fragments" layout, in order (17 cuts; the other layouts
+differ only in how many table shards they commit: "dropped turns" has 12 cuts with one):
+
+| Cuts | Mutation | A cut before it leaves |
+|---|---|---|
+| 0 | the open's setup (earlier generations' cleanup, the harness counts it as one step) | nothing written |
+| 1-10 | the verdict's table commit (`settle_damage`): each shard's `.pending` file created and written, synced, replaced over the shard, then the directory synced | the verdict in no durable shard, or in some of them; the log has no open record, so the damage is still past the newest epoch's last kept turn |
+| 11-14 | the new log segment: created, first write, sync, directory sync | the verdict durable; an empty segment, which recovery skips |
+| 15-16 | the open record: written, then synced | the verdict durable; the open record absent or unsynced |
+
+Every cut ends 18 ways, 16 crash seeds plus the crash that keeps nothing unsynced and the one
+that keeps everything written, and each reopen (twice) must equal the uncut open's `GroupStatus`
+and `bound` of each group, by value: damaged groups `bounded` at their block's bound (2 or 3), a
+group the gap's last block leaves with no manifest `lost`, a group no damage names `stored`. The
+six layouts are a gap of batch 3, a gap over both fragments, dropped turns past the kept turn,
+and a later turn proving the gap, each with a flipped byte or a zeroed sector (a write the
+device acknowledged and lost, which no sector check catches). `mutants.py
+open-record-before-table` commits the table after the open record and the test fails it: the
+new epoch makes the damage an earlier epoch's, past its kept turn, and a cut between the two
+leaves the table without the verdict.
+
+Plain flush mode (macOS `fsync`, no flush of the drive's cache; sync-mode.md) promises no
+acknowledged record across a power loss, only a prefix of a state or a reported loss. The same
+sweep in plain mode, 1,656 crash outcomes each reopened twice, finds 262 of 3,312 reopens
+disagree with the uncut open, in the four layouts a later turn proves: 260 report a group `lost`
+that the uncut open bounds or stores (louder), and 2 report both groups `stored` with a shorter
+prefix of their log (silent, within the promise). Full mode: 0 of 1,656 outcomes.
+
 The bound clears when the group's log keeps a checkpoint after it (the next open sees it first)
 or when the group closes into the table, whose base then supersedes it.
 

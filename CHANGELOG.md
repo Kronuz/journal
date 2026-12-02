@@ -21,6 +21,11 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- `lost_bound_test first_open` cuts the power at every mutation of the first open after damage past
+  the newest epoch's last kept turn, each cut ended 18 ways, and checks the reopen's status and bound
+  by value; the mutant `open-record-before-table` fails it. Plain flush mode's measured outcome (262
+  of 3,312 reopens differ, 260 louder and 2 a shorter prefix) is in
+  [docs/mechanisms/lost-bound.md](docs/mechanisms/lost-bound.md).
 - The manifest format carries the closed hard state: `KRNZJMC1` and `KRNZJMC2` replace
   `KRNZJMF1` and `KRNZJMF2`, which are refused (no reader for the old format). A manifest is 4
   bytes longer plus its closed hard state, for owned journals too. Only a shared group's record

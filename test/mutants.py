@@ -226,6 +226,12 @@ MUTANTS = {
     "owned-accepts-closed": ("include/journal/journal.h",
         "\t\t\tif (!frontier_.closed.empty()) { throw Corruption(\"an owned manifest carries no closed hard state\"); }\n", "",
         "journal_journal_test", ["checkpoint_corruption"]),
+    # The table commit after the open record: a cut between them reopens past the damage with no
+    # bound stored (rule 5).
+    "open-record-before-table": ("include/journal/turn_log.h",
+        "\t\tif (known.settle) { known.settle(recovered); }\n\t\tepoch_ = recovered.epoch; turn_ = recovered.last_turn;\n\t\tfor (const auto& [group, records] : recovered.groups) { if (!records.empty()) { sequences_[group] = records.back().sequence; } }\n\t\tfor (const auto& [group, bound] : known.bound) {\n\t\t\tif (!recovered.lost.contains(group)) { auto& last = sequences_[group]; last = std::max(last, bound); }\n\t\t}\n\t\tfor (auto group : recovered.lost) { lost_.insert(group); }\n\t\tnext_segment_ = highest_segment_ + 1;\n\t\tbegin_segment();\n\t\tdata_segments_.insert(segment_);\n\t\twrite([&](turn_log_detail::Emitter& emitter) { emitter.record(turn_log_detail::view(turn_log_detail::header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n",
+        "\t\tepoch_ = recovered.epoch; turn_ = recovered.last_turn;\n\t\tfor (const auto& [group, records] : recovered.groups) { if (!records.empty()) { sequences_[group] = records.back().sequence; } }\n\t\tfor (const auto& [group, bound] : known.bound) {\n\t\t\tif (!recovered.lost.contains(group)) { auto& last = sequences_[group]; last = std::max(last, bound); }\n\t\t}\n\t\tfor (auto group : recovered.lost) { lost_.insert(group); }\n\t\tnext_segment_ = highest_segment_ + 1;\n\t\tbegin_segment();\n\t\tdata_segments_.insert(segment_);\n\t\twrite([&](turn_log_detail::Emitter& emitter) { emitter.record(turn_log_detail::view(turn_log_detail::header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n\t\tif (known.settle) { known.settle(recovered); }\n",
+        "journal_lost_bound_test", ["first_open"]),
 }
 
 def main():
