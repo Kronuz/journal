@@ -283,8 +283,7 @@ bool failed_close_point(fl::op kind, bool after, bool same_slot, std::uint64_t s
 	std::uint64_t neighbor = group + 1;
 	while ((hd::slot(neighbor) == hd::slot(group)) != same_slot) { ++neighbor; }
 	std::vector<std::string> acknowledged;
-	const char* names[] = {"write", "sync", "sync_directory", "create", "replace", "remove"};
-	const auto at = std::string(names[int(kind)]) + (after ? " after" : " before") + (same_slot ? ", same slot" : ", other slot") + ", seed " + std::to_string(seed) + ": ";
+	const auto at = std::string(op_name(kind)) + (after ? " after" : " before") + (same_slot ? ", same slot" : ", other slot") + ", seed " + std::to_string(seed) + ": ";
 	{
 		Node node(disk);
 		node.append(group, "a1"); node.checkpoint(group, "bundle-a1");
@@ -1162,7 +1161,6 @@ void staged_crash() {
 		disk.crash(seed, sector_cut); ++points;
 		recover(disk, "before commit_closes, seed " + std::to_string(seed) + ": ");
 	}
-	const char* names[] = {"write", "sync", "sync_directory", "create", "replace", "remove"};
 	for (auto kind : {fl::op::remove, fl::op::create, fl::op::write, fl::op::sync, fl::op::replace, fl::op::sync_directory}) {
 		for (std::uint64_t occurrence = 1; occurrence <= (kind == fl::op::replace ? 2u : 1u); ++occurrence) {
 			for (bool after : {false, true}) {
@@ -1176,7 +1174,7 @@ void staged_crash() {
 						disk.clear_faults();
 					}
 					disk.crash(seed); ++points;
-					recover(disk, std::string(names[int(kind)]) + " " + std::to_string(occurrence) + (after ? " after" : " before") + ", seed " + std::to_string(seed) + ": ");
+					recover(disk, std::string(op_name(kind)) + " " + std::to_string(occurrence) + (after ? " after" : " before") + ", seed " + std::to_string(seed) + ": ");
 				}
 			}
 		}
@@ -1184,8 +1182,9 @@ void staged_crash() {
 	std::cout << "staged_crash: " << points << " points, " << closed << " groups recovered closed, " << open << " open\n";
 	check(closed > 0 && open > 0, "the faults leave groups closed and groups open");
 }
-// Host::flush_device reaches IO::flush_device once per call, never the other syncs, and a failure
-// propagates to the caller; the next call flushes again.
+// Host::flush_device reaches IO::flush_device once per call and opens, creates and removes no
+// name, a group's view forwards it the same way, and a failure propagates to the caller; the next
+// call flushes again.
 void flush_device() {
 	fl::filesystem disk;
 	Node node(disk);
@@ -1202,6 +1201,13 @@ void flush_device() {
 	check(threw && node.io->flushes == 4 && !node.io->flush_fails, "a failed device flush reaches the caller with its errno");
 	node.host->flush_device();
 	check(node.io->flushes == 5, "a flush after a failure flushes again");
+	auto view = node.host->group_io(7);
+	view->flush_device();
+	check(node.io->flushes == 6, "a group view's flush_device is one IO::flush_device");
+	node.io->flush_fails = true;
+	threw = false;
+	try { view->flush_device(); } catch (const std::system_error& e) { threw = e.code() == std::error_code(EIO, std::generic_category()); }
+	check(threw && node.io->flushes == 7, "a failed flush through a view reaches the caller with its errno");
 }
 }  // namespace
 

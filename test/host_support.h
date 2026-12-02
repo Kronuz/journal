@@ -109,6 +109,25 @@ std::shared_ptr<j::IO> host_io(fl::filesystem& disk) {
 	if (std::find(names.begin(), names.end(), "host") == names.end()) { disk.make_directory("host"); }
 	return std::make_shared<fl::io>(disk, "host");
 }
+// The name of a faultfs operation; the switch has no default, so an op faultlab adds is a
+// -Wswitch warning here, and the static_assert pins the op count the cases below cover.
+static_assert(static_cast<int>(fl::op::lease) == 10, "a faultfs op was added: name it in op_name");
+const char* op_name(fl::op kind) {
+	switch (kind) {
+		case fl::op::write: return "write";
+		case fl::op::sync: return "sync";
+		case fl::op::sync_directory: return "sync_directory";
+		case fl::op::flush_device: return "flush_device";
+		case fl::op::create: return "create";
+		case fl::op::replace: return "replace";
+		case fl::op::remove: return "remove";
+		case fl::op::truncate: return "truncate";
+		case fl::op::link: return "link";
+		case fl::op::preallocate: return "preallocate";
+		case fl::op::lease: return "lease";
+	}
+	throw std::logic_error("unknown faultfs op");
+}
 // A crash keeps any sector-boundary prefix of an unsynced append, as a real device may.
 const fl::crash_policy sector_cut{.size = fl::size_pick::sector};
 

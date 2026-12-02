@@ -27,6 +27,7 @@ Xapiand opens `plain`, and `full` under `--full-flush-ordering` (Xapiand PLAN D1
 | Artifact, manifest, table | `IO::sync_files`, `File::sync` | `fsync` each, then `F_FULLFSYNC` per device | `fsync` | `fsync` |
 | Namespace barrier | `IO::sync_directory` | directory `fsync`, then `F_FULLFSYNC` on `owner.lock` | directory `fsync` | `fsync` |
 | Turn log segment change | `IO::order_files_and_directory` | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |
+| On demand, `Host::flush_device()` | `IO::flush_device` | `F_FULLFSYNC` through `owner.lock` or the directory | the same | Linux `syncfs` on the directory; FreeBSD a directory `fsync`, no cache flush guaranteed on UFS |
 
 FreeBSD makes `fsync` everywhere, in both modes, and its AIO backend issues the run's barrier
 itself. Each `PosixFile` copies its backend's mode when it opens, so the queue worker's direct
@@ -34,14 +35,19 @@ itself. Each `PosixFile` copies its backend's mode when it opens, so the queue w
 
 ## Flushing the device on demand
 
-`Host::flush_device()` forwards to `IO::flush_device()`, completion's device cache flush, in any
-mode: plain included, where it is the one call that reaches the drive's cache. A consumer whose
-promise must survive a power loss although its syncs are plain (Xapiand's strata flushes the
-journal's device before the commit point that names it) calls it after the writes the promise
-covers; it orders nothing against other syncs. It is synchronous and the journal adds nothing to
-it: the IO's failure (`std::system_error` from `PosixIO`) reaches the caller, and the host's state
-is unchanged. `PrefixIO`, the per-group and per-loop views, forwards it too. Test:
-`journal_host_test flush_device` counts one `IO::flush_device` per call and propagates an `EIO`.
+`Host::flush_device()` forwards to `IO::flush_device()`, completion's device flush, whatever the
+mode (the table's last row; [completion's flush-mode.md](https://github.com/Kronuz/completion/blob/main/docs/mechanisms/flush-mode.md)
+has each platform's row and what it promises). On macOS plain it is the one call that makes
+`F_FULLFSYNC` where the journal's syncs make `fsync`; on Linux `syncfs` flushes the whole
+filesystem, which the mode's `fsync` calls already reach in both modes; on FreeBSD it is a
+directory `fsync` and promises no cache flush on UFS, so a consumer relying on it for a power-loss
+promise there gets none. A consumer whose promise must survive a power loss although its syncs are
+plain (Xapiand's strata flushes the journal's device before the commit point that names it) calls
+it after the writes the promise covers; it orders nothing against other syncs. It is synchronous
+and the journal adds nothing to it: the IO's failure (`std::system_error` from `PosixIO`) reaches
+the caller, and the host's state is unchanged. `PrefixIO`, the per-group and per-loop views,
+forwards it too. Test: `journal_host_test flush_device` counts one `IO::flush_device` per call,
+through the host and through a group view, and propagates an `EIO`.
 
 ## What survives
 
@@ -88,7 +94,7 @@ file opens:
   `IO::order_files_and_directory`) and mode, the site's last recorded call is faultlab's
   `call_for`, with the same `persists`, so a call completion weakens fails here instead of
   staying durable in the crash model; and completion's `sync_call` equals faultlab's `call_for`
-  for every site, mode and platform.
+  for those four sites, every mode and platform (`SyncSite::device` has no faultlab site yet).
 
 ## Cost
 

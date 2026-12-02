@@ -10,8 +10,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
-- `Host::flush_device()` flushes the host's device cache now, in any flush mode, by forwarding to
-  `IO::flush_device()`; a failure reaches the caller as the IO throws it. `PrefixIO` forwards it too
+- `Host::flush_device()` forwards to `IO::flush_device()`, in any flush mode: `F_FULLFSYNC` on
+  macOS, `syncfs` on Linux, a directory `fsync` on FreeBSD with no cache flush guaranteed on UFS. A
+  failure reaches the caller as the IO throws it. `PrefixIO` forwards it too
   ([docs/mechanisms/sync-mode.md](docs/mechanisms/sync-mode.md)).
 - `Store::close(closed, mode)`: a shared group closes into the table over batches of hard state
   only when `closed`, the caller's closed hard state (at most 64 opaque bytes), supersedes them;
@@ -24,6 +25,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- `host_test` names faultfs operations with `op_name`, a `switch` over `fl::op`, instead of an
+  array indexed by the enum: faultlab:0d1d33d inserts `op::flush_device` mid-enum, which read
+  past the array under ASan.
 - `lost_bound_test first_open` cuts the power at every mutation of the first open after damage past
   the newest epoch's last kept turn, each cut ended 18 ways, and checks the reopen's status and bound
   by value; the mutant `open-record-before-table` fails it. Plain flush mode's measured outcome (262
