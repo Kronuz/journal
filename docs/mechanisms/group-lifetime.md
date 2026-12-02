@@ -1,4 +1,4 @@
-> Status: CURRENT (2026-12-01) how a Host hands a group to one Store at a time and takes it back,
+> Status: CURRENT (2026-12-02) how a Host hands a group to one Store at a time and takes it back,
 > `Host::hold`, `Host::settle`, `TurnDriver::evict` and `TurnLog::live` in `include/journal/`, and
 > how `Store::found` starts a group whose first record is its first publication.
 > Consumers: consensus's Driver (a group's Worker owns its Store) and Xapiand's index pool, which
@@ -70,16 +70,32 @@ removes that window:
    before naming them, and the id's next `create` or `found` (or `delete_group`) removes them.
    After it the group recovers whole. When the open finds damage anywhere in the log, it loses
    every open entry it holds no record of, so a founding whose entry is durable reopens `lost`
-   instead, its artifacts removed and its id refused, as a created group whose first turn was lost
-   does.
-4. **Refusals.** `found` of an id that is stored, closed or lost throws `std::logic_error` ("the
+   on a damaged medium (a flipped byte), its artifacts removed and its id refused, as a created
+   group whose first turn was lost does; a power cut alone never leaves it so (item 4).
+4. **The device flushed, in every flush mode.** A plain sync on macOS only pushes bytes and names
+   into the drive's cache ([sync-mode](sync-mode.md)), so a power cut keeps any of them, in any
+   order. The found settles its own steps with `IO::flush_device`, whatever the mode:
+   - Each table commit of a slot that holds a founding (the entry's, a serial block's, a
+     neighbor's in the same slot) flushes after its shard files' sync, before their renames, and
+     again after the directory sync (`Host::commit`): a cut keeps the shard old or new, never torn
+     (a torn shard loses every group of its slot), and the entry is durable before any artifact
+     it reserves is named.
+   - The turn carrying the publication flushes before its write and after its barrier
+     (`TurnDriver::stage(..., flush)`): the artifacts, their names and every earlier turn are
+     durable before the record can be, and the record is durable before any later turn is
+     written and before the publication returns. So a cut leaves the record whole or as the
+     log's torn tail, which is no damage; nothing later in the log can make it damage.
+   The flags clear when the publication settles (`Host::founded`) or the founding is released. A
+   found costs four device flushes over `create` plus checkpoint (two per founding table commit,
+   two around the publication's turn); the cost is under "Cost".
+5. **Refusals.** `found` of an id that is stored, closed or lost throws `std::logic_error` ("the
    group exists, is closed, or is lost") and changes nothing; of an id a live Store holds, or
    whose records are unsettled, `std::system_error` with `EWOULDBLOCK`; on an owned Store,
    `std::logic_error` ("only a shared group is founded"); on a failed loop, `EIO` (the rule's
    item 5). Before the publication is staged, an append and a close throw `std::logic_error` ("a
    founded group's first record is its first publication"), and a publication at another sequence
    `std::invalid_argument`: none stages a record or fences the Store, which can still publish.
-5. **A founding released before its publication is absent at once.** `Host::status` reads an open
+6. **A founding released before its publication is absent at once.** `Host::status` reads an open
    entry as `stored` when its group has a record (recovered, in the log, or staged) or a table
    manifest, or while it is created or recovered and its hold has not ended. A released founding
    has none of these, so it reads `none` in the same Host, as it would after a reopen, before
@@ -95,19 +111,44 @@ A cut at `k` lets the first `k` operations happen and fails the next.
 
 | Cut (fresh layout) | Step | The operation the cut fails | Reopen |
 |---|---|---|---|
-| 0-5 | the first artifact's serial block: the table commit of the new entry | remove, create, write, sync, replace, sync_directory | absent |
-| 6-12 | the application artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifact |
-| 13-14 | a neighbor's batch turn | write, sync | absent |
-| 15-21 | the bundle artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifacts |
-| 22 | the publication's turn | write | absent |
-| 23 | the turn's barrier, the commit point | sync | absent, or whole when the crash keeps the write |
-| 24 | none: the uncut run | | whole |
+| 0-7 | the first artifact's serial block: the table commit of the new entry | remove, create, write, sync, flush_device, replace, sync_directory, flush_device | absent |
+| 8-14 | the application artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifact |
+| 15-16 | a neighbor's batch turn | write, sync | absent |
+| 17-23 | the bundle artifact | create, write, sync, write, write, sync, sync_directory | absent; orphaned artifacts |
+| 24-25 | the publication's turn: the flush before it, its write | flush_device, write | absent |
+| 26 | the turn's barrier, the commit point | sync | absent, or whole when the crash keeps the write |
+| 27 | the flush after the barrier | flush_device | absent, or whole when the crash keeps the write |
+| 28 | none: the uncut run | | whole |
 
-The deleted layout has the same 24 operations; the released founding adds the removal of its
-artifact and a directory sync at `found` (cuts 0-1). Of 1,386 outcomes, 1,306 reopen absent and
-80 whole; every absent one founds again whole, leaving only its own two artifacts. The mutant
+The deleted layout has the same 28 operations; the released founding adds the removal of its
+artifact and a directory sync at `found` (cuts 0-1). Of 1,602 outcomes, 1,457 reopen absent and
+145 whole; every absent one founds again whole, leaving only its own two artifacts. The mutant
 `found-stages-first` (`test/mutants.py`: `found` stages the empty record as `create` does) reopens
 `stored` without the checkpoint from the first turn after `found` on, and fails the case.
+
+`store_found_test power` runs the re-found's journal half (strata's `group_refound` crash with
+the journal on a device of its own and distinct ids): an old group closed at its checkpoint and
+the device flushed, then its `delete_group` and the found of another id, with and without a
+neighbor's batch between the artifacts. It cuts every one of the 43 mutations in each flush mode
+and ends each cut 18 ways:
+
+| Mode | Neighbor | Outcomes | Absent | Whole | Old group torn by its delete |
+|---|---|---|---|---|---|
+| full | no | 792 | 710 | 82 | 0 |
+| full | yes | 792 | 749 | 43 | 0 |
+| plain | no | 792 | 720 | 72 | 57 |
+| plain | yes | 792 | 763 | 29 | 57 |
+
+In plain mode without the flushes (the parent commit), 412 checks of the founded group failed
+between cuts 5 and 39 of 39: the founded id reopened
+`lost` (its new shard renamed over torn bytes), a re-found hit its own orphaned artifact names
+(`create: File exists`, their entry's rename lost while their names survived), a recover found a
+publication record without its artifacts, and the uncut run reopened absent (nothing flushed
+after it returned). With them every outcome is absent or whole by value, and the uncut run is
+whole. The old group's column is the delete's own plain-mode outcome, not the found's: a cut
+between `delete_group`'s table commit and the found's first device flush may keep that shard's
+rename over torn bytes, which loses every group of its slot; the case admits it only before the
+found's first flush, which settles it.
 
 ## Release: what the Host keeps for a released group
 

@@ -360,8 +360,9 @@ public:
 	std::uint64_t enqueue_turn(std::shared_ptr<IOOperation> operation, MutationToken token) {
 		if (!shared() || !turn_record_) { throw std::logic_error("no turn record staged"); }
 		auto record = std::move(*turn_record_); turn_record_.reset();
-		const auto sequence = turns_->stage(std::move(record), std::move(operation), token);
-		founding_ = false;  // only a checkpoint is staged while founding: the group's first record
+		// A founding's publication, its first record, flushes the device around its turn.
+		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, founding_);
+		founded_ = std::exchange(founding_, false);  // only a checkpoint is staged while founding: the group's first record
 		return sequence;
 	}
 	TurnDriver* turns() const noexcept { return turns_; }
@@ -436,6 +437,7 @@ public:
 		// Both metadata copies were allocated before submission. Terminal
 		// publication settlement moves them without allocating a return copy.
 		frontier_ = std::move(checkpoint_target_->selected); if (!shared()) { data_ = operation->file_; }
+		if (std::exchange(founded_, false)) { host_->founded(group_); }  // durable and flushed: its table commits stop flushing
 		auto result = std::move(checkpoint_target_->returned); checkpoint_target_.reset();
 		operation->settled(); checkpoint_operation_.reset(); return result;
 	}
@@ -597,7 +599,7 @@ private:
 	Frontier create_shared(Identity identity, std::uint64_t sequence, bool founding) {
 		try {
 			hold_ = host_->hold(group_);
-			host_->create_group(group_);
+			host_->create_group(group_, founding);
 			owner_->lock = io_.acquire_owner(false);
 			frontier_ = Frontier{}; frontier_.identity = identity; frontier_.sequence = frontier_.base_sequence = sequence;
 			record_sequence_ = turns_->retired(group_);  // past a deleted incarnation's (Host::delete_group)
@@ -798,6 +800,7 @@ private:
 	std::unique_ptr<Host::Hold> hold_;  // a shared group's, from create, found or recover until close or the journal's end
 	bool ready_ = false;
 	bool founding_ = false;  // found, until its first publication is staged
+	bool founded_ = false;  // the founding's publication staged, until it settles
 };
 
 } // namespace kronuz::journal

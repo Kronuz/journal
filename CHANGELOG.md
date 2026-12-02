@@ -6,6 +6,21 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-02
+
+### Changed
+
+- `Store::found` is absent or whole under a power cut in every flush mode, and durable when its
+  publication returns. Plain mode on macOS only pushes a sync into the drive's cache, so a cut
+  could keep a founding's table rename without its bytes (the id reopened `lost`), its
+  publication record without its artifacts (`recover` failed), or its artifacts without its
+  entry (the next `found` hit their names). Now each table commit of a slot holding a founding
+  flushes the device before its renames and after its directory sync, and the publication's
+  turn flushes before its write and after its barrier (`TurnDriver::stage(..., flush)`): four
+  device flushes per found, measured in
+  [docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md#cost).
+  `store_found_test power` cuts the re-found's journal half in both modes.
+
 ## 2026-12-01
 
 ### Added

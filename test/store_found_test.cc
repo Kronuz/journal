@@ -273,7 +273,9 @@ void cut() {
 // group's delete and the found of another id, cut at every mutation in each flush mode, with and
 // without a neighbor's batch between the artifacts, each cut ended 18 ways. The founded group
 // reopens absent (status none) or whole by value, never lost or stored without its checkpoint;
-// the old group closed as it was or deleted; an absent group founds again whole.
+// the old group closed as it was or deleted, or, in plain mode before the found's first device
+// flush, lost with a shard the delete's commit tore (the delete's own plain-mode outcome); an
+// absent group founds again whole, and a run that returned reopens whole.
 const std::uint64_t old_group = 5;
 fl::filesystem carried(bool plain, bool with_neighbor) {
 	fl::filesystem disk;
@@ -312,19 +314,25 @@ void power() {
 				carry(node, with_neighbor);
 				total = probe.mutations() - start;
 			}
-			std::size_t absent = 0, stored = 0, failed_cuts = 0;
+			std::size_t absent = 0, stored = 0, torn = 0, failed_cuts = 0;
 			std::string failed_at;
+			// The cut at `at` fails operation `at`, which the counts include: the flushes that took
+			// effect before it are the ones the cut at `at - 1` counted.
+			std::uint64_t counted = 0, completed = 0;
 			for (std::uint64_t at = 0; at <= total; ++at) {
 				const auto before = failures;
+				const bool flushed = completed > 0;
 				for (int outcome = 0; outcome < 18; ++outcome) {
 					fl::filesystem disk = base.snapshot();
 					const auto where = name + ", cut at " + std::to_string(at) + " of " + std::to_string(total) + " outcome " + std::to_string(outcome) + ": ";
+					const auto flushes_before = disk.operations(fl::op::flush_device);
 					{
 						Node node(disk);
 						disk.power_off_after(at);
 						try { carry(node, with_neighbor); check(at == total, where + "only the uncut run founds"); }
 						catch (const std::exception& error) { check(disk.powered_off(), where + "only the power cut fails the run, which threw " + error.what()); }
 					}
+					counted = disk.operations(fl::op::flush_device) - flushes_before;
 					fl::crash_policy policy{};
 					if (outcome == 16) { policy = {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}; }
 					if (outcome == 17) { policy = {fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh}; }
@@ -332,7 +340,10 @@ void power() {
 					try {
 						Node node(disk);
 						const auto old_status = node.host->status(old_group);
-						check(old_status == j::GroupStatus::none || old_status == j::GroupStatus::closed, where + "the old group is closed or deleted, not status " + std::to_string(static_cast<int>(old_status)));
+						const bool torn_delete = plain && !flushed && old_status == j::GroupStatus::lost && node.host->entry(old_group).value_or(j::GroupEntry{1}).incarnation == 0;
+						if (torn_delete) { ++torn; }
+						check(old_status == j::GroupStatus::none || old_status == j::GroupStatus::closed || torn_delete,
+							where + "the old group is closed or deleted, not status " + std::to_string(static_cast<int>(old_status)));
 						if (old_status == j::GroupStatus::closed) {
 							const auto entry = node.host->entry(old_group);
 							check(entry && entry->incarnation == old_entry->incarnation && entry->manifest == old_entry->manifest, where + "the old group stays closed at its checkpoint");
@@ -348,16 +359,17 @@ void power() {
 						if (status != j::GroupStatus::none) { continue; }
 						check(at < total, where + "the uncut run is never absent");
 						++absent;
-						if (node.host->status(old_group) == j::GroupStatus::closed) { node.host->delete_group(old_group); }
+						if (old_status == j::GroupStatus::closed) { node.host->delete_group(old_group); }
 						found(node, [](const char*) {}, with_neighbor);
 						node.stores.erase(founded);
 						const auto state = node.recover(founded);
 						check(whole(state), where + "an absent group founds again whole: " + describe(state));
 					} catch (const std::exception& error) { check(false, where + "the reopen threw " + error.what()); }
 				}
+				completed = counted;
 				if (failures != before) { ++failed_cuts; failed_at += " " + std::to_string(at); }
 			}
-			std::cout << "power " << name << ": " << total << " mutations, " << (total + 1) * 18 << " outcomes: " << absent << " absent, " << stored << " stored; failing cuts:" << (failed_cuts ? failed_at : " none") << '\n';
+			std::cout << "power " << name << ": " << total << " mutations, " << (total + 1) * 18 << " outcomes: " << absent << " absent, " << stored << " stored, old group torn by its delete " << torn << "; failing cuts:" << (failed_cuts ? failed_at : " none") << '\n';
 		}
 	}
 }

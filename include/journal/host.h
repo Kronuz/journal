@@ -163,7 +163,7 @@ public:
 		auto& turns = driver_of(group);
 		turns.forget(group, std::numeric_limits<std::uint64_t>::max());
 		turns.log().refuse(group);
-		opened_[loop(group)].erase(group);
+		opened_[loop(group)].erase(group); founding_[loop(group)].erase(group);
 		closes_[loop(group)].erase(group);  // a lost group's staged close is withdrawn
 	}
 	// The group's view of the directory: its own names, and a scan that probes its serials. On the
@@ -259,7 +259,7 @@ public:
 		for (auto group : ended) {
 			if (holding(group)) { continue; }
 			if (turns.staged(group)) { unsettled.push_back(group); continue; }
-			turns.evict(group); opened_[at].erase(group);
+			turns.evict(group); opened_[at].erase(group); founding_[at].erase(group);
 		}
 		if (!unsettled.empty()) {
 			std::lock_guard lock(holds_mutex_);
@@ -274,8 +274,9 @@ public:
 	// became durable, or a deleted one; the earlier incarnation's artifacts go first. Its first
 	// serial block is reserved by its first artifact (next_artifact), durably, so no artifact is
 	// named by an undurable block. It keeps a deleted incarnation's floor (base): its records
-	// follow that incarnation's in the log, from TurnDriver::retired on.
-	void create_group(std::uint64_t group) {
+	// follow that incarnation's in the log, from TurnDriver::retired on. A founding's (Store::found)
+	// slot commits flush the device until founded() (docs/mechanisms/group-lifetime.md, "Founding").
+	void create_group(std::uint64_t group, bool founding = false) {
 		// A failed turn's records may be durable past sequence(), so status() may read none.
 		if (driver_of(group).failed()) { throw std::system_error(EIO, std::generic_category(), "the group's loop failed: it is created once the host reopens"); }
 		if (status(group) != GroupStatus::none) { throw std::logic_error("the group exists, is closed, or is lost"); }
@@ -285,8 +286,11 @@ public:
 		entry = GroupEntry{entry.incarnation + 1, GroupState::open, 0, 0, entry.base, {}, 0};
 		dirty_[loop(group)].insert(group);
 		opened_[loop(group)].insert(group);
+		if (founding) { founding_[loop(group)].insert(group); }
 		publish(group, entry);  // its views name nothing until its first block
 	}
+	// The founding's first publication is durable: its slot's commits stop flushing the device.
+	void founded(std::uint64_t group) { founding_[loop(group)].erase(group); }
 	// A closed or parked group opens again; its table record is staged again by its holder.
 	void reopen_group(std::uint64_t group) {
 		load(group);
@@ -361,7 +365,7 @@ public:
 		// The rename may be in the namespace: nothing holds the group until the host reopens.
 		try { update(group, [&](GroupEntry& entry) { entry = deleted; }); }
 		catch (...) { shard.at(group).in_doubt = true; throw; }
-		turns.forget(group, deleted.base + 1); opened_[loop(group)].erase(group);
+		turns.forget(group, deleted.base + 1); opened_[loop(group)].erase(group); founding_[loop(group)].erase(group);
 		if (deleted.mark == deleted.high) { return; }
 		auto& entry = shard.emplace(group, std::move(deleted)).first->second;
 		if (remove_artifacts(group, entry)) { io_->sync_directory(); }
@@ -493,7 +497,7 @@ private:
 			}
 			throw;
 		}
-		for (const auto& record : records) { driver_of(record.group).forget(record.group, record.sequence + 1); opened_[loop(record.group)].erase(record.group); }
+		for (const auto& record : records) { driver_of(record.group).forget(record.group, record.sequence + 1); opened_[loop(record.group)].erase(record.group); founding_[loop(record.group)].erase(record.group); }
 		for (auto slot : slots) { std::erase_if(shards_[slot], [](const auto& item) { return host_detail::filed(item.second); }); }
 	}
 	bool remove_artifacts(std::uint64_t group, GroupEntry& entry) {
@@ -522,13 +526,20 @@ private:
 		std::erase_if(shard, [](const auto& item) { return host_detail::filed(item.second); });
 	}
 	// Replaces the shards the groups' entries fall in: writes each `.pending`, syncs them all with
-	// one call, renames them, then syncs the directory once; the groups' views see their ranges. A
+	// one call, renames them, then syncs the directory once; the groups' views see their ranges.
+	// When a slot holds a founding, the device is flushed before the renames and after the
+	// directory sync, so in every flush mode a cut leaves its shard whole, old or new, and the
+	// entry durable before any artifact it reserves is named. A
 	// shard holds the open and lost entries in memory under its node and the closed ones only its
 	// file holds; one past leaf_bytes splits, and the split node's file goes once its children are
 	// durable. A damaged shard is never rewritten. A committed group is no longer dirty.
 	void commit(const std::set<std::uint64_t>& groups) {
 		std::set<host_detail::Shard> shards; std::set<std::uint32_t> slots;
 		for (auto group : groups) { shards.insert(shard_of(group)); slots.insert(host_detail::slot(group)); }
+		bool founding = false;
+		for (auto slot : slots) {
+			for (auto group : founding_[host_detail::loop(slot, loops_)]) { founding = founding || host_detail::slot(group) == slot; }
+		}
 		remove_orphans(slots);
 		struct Write { host_detail::Shard shard; std::string bytes; };
 		std::vector<Write> writes; std::vector<host_detail::Shard> split;
@@ -556,6 +567,7 @@ private:
 		for (auto& file : files) { syncing.push_back(file.get()); }
 		io_->sync_files(syncing);
 		files.clear();
+		if (founding) { io_->flush_device(); }
 		// A split's children renamed before a failure are orphans: the next commit removes them
 		// before it renames, so the split node's later versions are never shadowed.
 		for (const auto& write : writes) {
@@ -563,6 +575,7 @@ private:
 			io_->replace(host_detail::shard_name(write.shard) + ".pending", host_detail::shard_name(write.shard));
 		}
 		io_->sync_directory();
+		if (founding) { io_->flush_device(); }
 		for (auto slot : slots) { orphans_[slot].clear(); }
 		for (auto shard : split) {
 			auto& nodes = nodes_[shard.first];
@@ -679,7 +692,7 @@ private:
 		if (removed) { io_->sync_directory(); }
 		loops_ = stored;
 		if (stored != options_.loops) { repartition(); }
-		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
+		opened_.resize(loops_); founding_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
 		// Each driver's recovery stores its verdict before the driver writes its open record.
 		auto groups = known(loops_);
 		for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
@@ -860,6 +873,7 @@ private:
 	std::map<std::pair<std::uint64_t, std::uint32_t>, std::vector<std::string>> logs_;
 	std::vector<std::shared_ptr<IO>> loop_views_;
 	std::vector<std::set<std::uint64_t>> opened_;  // per loop: groups a consumer created or recovered, until released or closed
+	std::vector<std::set<std::uint64_t>> founding_;  // per loop: foundings whose first publication is not yet durable
 	mutable std::mutex holds_mutex_;
 	std::set<std::uint64_t> holds_;  // groups a live Store holds
 	std::vector<std::vector<std::uint64_t>> released_;  // per loop: groups whose holds ended, for settle()

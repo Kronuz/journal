@@ -261,13 +261,16 @@ public:
 	// at that turn's barrier with the token it was staged with. A record no segment holds is
 	// refused at the next turn: its operation, and those of its group's later records, fail with
 	// std::length_error, and so do durable() waits on them, until the group is forgotten or evicted.
+	// A `flush` record's turn flushes the device before its write and after its barrier, so in
+	// every flush mode what precedes the turn is durable before it, and the turn before any later
+	// one and before its operations complete (a founding's first publication).
 	// Returns the record's sequence.
-	std::uint64_t stage(TurnRecord record, std::shared_ptr<IOOperation> operation = {}, MutationToken token = {}) {
+	std::uint64_t stage(TurnRecord record, std::shared_ptr<IOOperation> operation = {}, MutationToken token = {}, bool flush = false) {
 		if (log_failed_) { throw std::logic_error("turn driver failed"); }
 		if (sealing_) { throw std::logic_error("a sealer cannot stage records"); }
 		const auto group = record.group, sequence = record.sequence;
 		if (sequence <= retired(group)) { throw std::logic_error("a record reuses a sequence its group's closed incarnation retired"); }
-		pending_.push_back({std::move(record), std::move(operation), token});
+		pending_.push_back({std::move(record), std::move(operation), token, false, {}, flush});
 		{
 			std::lock_guard hold(sealers_mutex_);
 			if (auto found = sealers_.find(group); found != sealers_.end()) { found->second.staged = sequence; mark(found->second); }
@@ -292,6 +295,10 @@ public:
 	const TurnLog::TurnWrite& write() const { if (!write_) { throw std::logic_error("no turn in flight"); } return *write_; }
 	void completed() {
 		if (!write_) { throw std::logic_error("no turn in flight"); }
+		if (flushing_) {
+			try { io_.flush_device(); } catch (...) { failed(std::current_exception()); throw; }
+			flushing_ = false;
+		}
 		// Reclamation after the barrier can fail; the operations then fail too, which is
 		// safe: a durable record reported failed is merely unacknowledged.
 		try { log_.completed(); } catch (...) { log_.failed(); write_.reset(); fail(std::current_exception()); throw; }
@@ -308,7 +315,7 @@ public:
 	}
 	// The turn's write or barrier failed: the log fails, and so does every operation
 	// staged with it or after it.
-	void failed(std::exception_ptr error) noexcept { log_.failed(); write_.reset(); fail(error); }
+	void failed(std::exception_ptr error) noexcept { log_.failed(); write_.reset(); flushing_ = false; fail(error); }
 
 	// Writes and syncs the oldest pending and sealed records that fit a segment as one turn;
 	// when there are none, writes nothing if a waiter asked the sealers, and throws otherwise.
@@ -506,13 +513,16 @@ private:
 		const auto take = used <= whole_room() ? records.size() : log_.fitting(records);
 		for (std::size_t i = take; i < records.size(); ++i) { pending_[i].record = std::move(records[i]); }
 		records.resize(take);
-		if (before_turn_) {
-			try { before_turn_(); }
-			catch (...) {
-				for (std::size_t i = 0; i < take; ++i) { pending_[i].record = std::move(records[i]); }
-				fail(std::current_exception()); throw;
-			}
+		bool flush = false;
+		for (std::size_t i = 0; i < take; ++i) { flush = flush || pending_[i].flush; }
+		try {
+			if (before_turn_) { before_turn_(); }
+			if (flush) { io_.flush_device(); }
+		} catch (...) {
+			for (std::size_t i = 0; i < take; ++i) { pending_[i].record = std::move(records[i]); }
+			fail(std::current_exception()); throw;
 		}
+		flushing_ = flush;
 		flight_.assign(std::make_move_iterator(pending_.begin()), std::make_move_iterator(pending_.begin() + static_cast<std::ptrdiff_t>(take)));
 		pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(take));
 		try { write_ = log_.stage(records); }
@@ -686,7 +696,7 @@ private:
 	}
 
 	// `sealer` sealed the record; null for a staged one.
-	struct Pending { TurnRecord record; std::shared_ptr<IOOperation> operation; MutationToken token; bool submitted = false; std::shared_ptr<Sealer> sealer; };
+	struct Pending { TurnRecord record; std::shared_ptr<IOOperation> operation; MutationToken token; bool submitted = false; std::shared_ptr<Sealer> sealer; bool flush = false; };
 	static void finish(Pending& item, std::exception_ptr error) noexcept {
 		if (!item.operation) { return; }
 		MutationCompletion completion; completion.token = item.token; completion.error = error;
@@ -760,6 +770,7 @@ private:
 	task::scheduler_ref loop_;  // the holder's loop, while it holds the driver
 	Wakeup* wakeup_ = nullptr;  // run()'s, while it runs
 	std::optional<TurnLog::TurnWrite> write_;
+	bool flushing_ = false;  // the turn in flight carries a flush record: completed() flushes the device first
 	detail::TurnWaiter* waiters_ = nullptr;
 	std::exception_ptr failure_;
 	std::exception_ptr deferred_;  // a repeat sealer call's failure: fails the driver once its turn completes

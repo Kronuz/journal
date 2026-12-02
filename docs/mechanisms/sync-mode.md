@@ -43,7 +43,10 @@ filesystem, which the mode's `fsync` calls already reach in both modes; on FreeB
 directory `fsync` and promises no cache flush on UFS, so a consumer relying on it for a power-loss
 promise there gets none. A consumer whose promise must survive a power loss although its syncs are
 plain (Xapiand's strata flushes the journal's device before the commit point that names it) calls
-it after the writes the promise covers; it orders nothing against other syncs. It is synchronous
+it after the writes the promise covers; it orders nothing against other syncs. `Store::found`
+flushes the device itself around its table commits and its publication's turn, in every mode, so
+a found is absent or whole after a power cut and durable on return
+([group-lifetime](group-lifetime.md#founding-a-group-whose-first-record-is-its-first-publication), item 4). It is synchronous
 and the journal adds nothing to it: the IO's failure (`std::system_error` from `PosixIO`) reaches
 the caller, and the host's state is unchanged. `PrefixIO`, the per-group and per-loop views,
 forwards it too. Test: `journal_host_test flush_device` counts one `IO::flush_device` per call,
