@@ -347,8 +347,8 @@ public:
 	// Deletes a closed or released group (open, no Store holding it) so its next create_group
 	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
 	// forgets it, then its artifacts go. A power cut keeps all of it or none, in every flush mode:
-	// it first flushes the device, then orders its commits (Order); an open finishes a recorded
-	// delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
+	// it first flushes the device, and its commits are ordered as every commit is; an open finishes
+	// a recorded delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
 	void delete_group(std::uint64_t group) {
 		const auto found = entry(group);
 		auto& turns = driver_of(group);
@@ -366,13 +366,13 @@ public:
 		io_->flush_device();
 		closes_[loop(group)].erase(group);  // the delete supersedes a staged close; a failed flush keeps it
 		// The rename may be in the namespace: nothing holds the group until the host reopens.
-		try { update(group, [&](GroupEntry& entry) { entry = deleted; }, Order::ordered); }
+		try { update(group, [&](GroupEntry& entry) { entry = deleted; }); }
 		catch (...) { shard.at(group).in_doubt = true; throw; }
 		turns.forget(group, deleted.base + 1); opened_[loop(group)].erase(group); founding_[host_detail::slot(group)].erase(group);
 		if (deleted.mark == deleted.high) { return; }
 		auto& entry = shard.emplace(group, std::move(deleted)).first->second;
 		if (remove_artifacts(group, entry)) { io_->sync_directory(); }
-		update(group, [](GroupEntry&) {}, Order::ordered);
+		update(group, [](GroupEntry&) {});
 	}
 	// Parks the loop's idle groups (docs/design/idle-groups.md D2): every group no consumer has
 	// open (no Store holds it, no sealer is registered), with nothing staged and one live record, a
@@ -411,11 +411,6 @@ public:
 	}
 
 private:
-	// How a table commit orders its shards where a plain sync only reaches the drive's cache
-	// (docs/mechanisms/host-delete.md, "Ordering"). An `ordered` commit's syncs are ordering
-	// points: no rename reaches the disk ahead of its bytes, and no later removal (the caller's,
-	// a split node's) ahead of the renames.
-	enum class Order { none, ordered };
 	const GroupEntry* resident(std::uint64_t group) const {
 		const auto& shard = shards_[host_detail::slot(group)];
 		auto found = shard.find(group); return found == shard.end() ? nullptr : &found->second;
@@ -517,32 +512,33 @@ private:
 		entry.mark = entry.high;
 		return removed;
 	}
-	// Changes the group's entry and commits its shard, ordered as `order` says. A failed write
-	// restores the entry, so the table in memory never runs ahead of the disk and nothing acts on
-	// an undurable change. A restored closed entry stays in memory, since the file may hold it
-	// open, until a commit of its slot writes it; a committed slot keeps no closed entry in memory.
-	template <class Change> void update(std::uint64_t group, Change&& change, Order order = Order::none) {
+	// Changes the group's entry and commits its shard. A failed write restores the entry, so the
+	// table in memory never runs ahead of the disk and nothing acts on an undurable change. A
+	// restored closed entry stays in memory, since the file may hold it open, until a commit of its
+	// slot writes it; a committed slot keeps no closed entry in memory.
+	template <class Change> void update(std::uint64_t group, Change&& change) {
 		auto& shard = shards_[host_detail::slot(group)];
 		std::optional<GroupEntry> before;
 		if (auto found = shard.find(group); found != shard.end()) { before = found->second; }
 		auto& entry = shard[group];
-		try { change(entry); commit({group}, order); }
+		try { change(entry); commit({group}); }
 		catch (...) {
 			if (before) { entry = std::move(*before); } else { shard.erase(group); }
 			throw;
 		}
 		std::erase_if(shard, [](const auto& item) { return host_detail::filed(item.second); });
 	}
-	// Replaces the shards the groups' entries fall in: writes each `.pending`, syncs them all with
-	// one call, renames them, then syncs the directory once; the groups' views see their ranges.
-	// When a slot holds a founding, the device is flushed before the renames and after the
-	// directory sync, so in every flush mode a cut leaves its shard whole, old or new, and the
-	// entry durable before any artifact it reserves is named. An ordered commit (Order) keeps its
-	// shard whole, old or new, with ordering points in place of the syncs. A
-	// shard holds the open and lost entries in memory under its node and the closed ones only its
-	// file holds; one past leaf_bytes splits, and the split node's file goes once its children are
-	// durable. A damaged shard is never rewritten. A committed group is no longer dirty.
-	void commit(const std::set<std::uint64_t>& groups, Order order = Order::none) {
+	// Replaces the shards the groups' entries fall in: writes each `.pending`, orders them all with
+	// one ordering point, renames them, then orders the directory once; the groups' views see their
+	// ranges. The ordering points keep every rename behind its bytes and every later removal (the
+	// caller's, a split node's, the log's) behind the renames, in every flush mode
+	// (docs/mechanisms/record-order.md). When a slot holds a founding, the device is also flushed
+	// before the renames and after the directory's ordering point, so the entry is durable before
+	// any artifact it reserves is named. A shard holds the open and lost entries in memory under its
+	// node and the closed ones only its file holds; one past leaf_bytes splits, and the split node's
+	// file goes once its children are durable. A damaged shard is never rewritten. A committed group
+	// is no longer dirty.
+	void commit(const std::set<std::uint64_t>& groups) {
 		std::set<host_detail::Shard> shards; std::set<std::uint32_t> slots;
 		for (auto group : groups) { shards.insert(shard_of(group)); slots.insert(host_detail::slot(group)); }
 		bool founding = false;
@@ -572,7 +568,7 @@ private:
 		}
 		std::vector<File*> syncing; syncing.reserve(files.size());
 		for (auto& file : files) { syncing.push_back(file.get()); }
-		if (order == Order::ordered) { io_->order_files_and_directory(syncing); } else { io_->sync_files(syncing); }
+		io_->order_files_and_directory(syncing);
 		files.clear();
 		if (founding) { io_->flush_device(); }
 		// A split's children renamed before a failure are orphans: the next commit removes them
@@ -581,7 +577,7 @@ private:
 			if (!stored(write.shard)) { orphans_[write.shard.first].push_back(write.shard.second); }
 			io_->replace(host_detail::shard_name(write.shard) + ".pending", host_detail::shard_name(write.shard));
 		}
-		if (order == Order::ordered) { io_->order_files_and_directory({}); } else { io_->sync_directory(); }
+		io_->order_files_and_directory({});
 		if (founding) { io_->flush_device(); }
 		for (auto slot : slots) { orphans_[slot].clear(); }
 		for (auto shard : split) {
@@ -794,16 +790,16 @@ private:
 			if (entry.state != GroupState::lost) { entry.state = GroupState::lost; entry.bound = 0; changed.insert(id); }
 		}
 		if (!changed.empty()) { commit(changed); }
-		changed.clear(); bool removed = false, deleted = false;
+		changed.clear(); bool removed = false;
 		for (std::uint32_t slot = 0; slot < host_detail::slots; ++slot) {
 			for (auto& [id, entry] : shards_[slot]) {
 				if ((entry.state == GroupState::lost || entry.state == GroupState::deleted) && entry.mark < entry.high) {
-					removed |= remove_artifacts(id, entry); changed.insert(id); deleted |= entry.state == GroupState::deleted;
+					removed |= remove_artifacts(id, entry); changed.insert(id);
 				}
 			}
 		}
 		if (removed) { io_->sync_directory(); }
-		if (!changed.empty()) { commit(changed, deleted ? Order::ordered : Order::none); }
+		if (!changed.empty()) { commit(changed); }
 	}
 	// L changed: (1) stream each log of the stored generation in turn into the next generation's
 	// L_new logs: its groups' records join their new loop's turn, written and synced once it holds
