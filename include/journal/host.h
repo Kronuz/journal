@@ -671,6 +671,9 @@ private:
 		return names;
 	}
 	void open() {
+		// A killed process's renames may still be only in the drive's cache: ordered here, ahead of
+		// every removal this open makes on what it reads (docs/mechanisms/record-order.md, T13).
+		io_->order_files_and_directory({});
 		auto names = scan();
 		for (const auto& name : names.pending) { io_->remove(name); }
 		if (!names.pending.empty()) { io_->sync_directory(); }
