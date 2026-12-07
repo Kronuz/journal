@@ -679,7 +679,6 @@ private:
 			if (!names.shards.empty() || !logs_.empty()) { throw Corruption("host directory without its layout"); }
 			generation_ = 1;
 			host_detail::replace_file(*io_, std::string(host_detail::layout_name), host_detail::encode_layout(identity_, stored, generation_));
-			io_->sync_directory();
 		} else {
 			std::tie(stored, generation_) = host_detail::decode_layout(host_detail::read_file(*io_, host_detail::layout_name, 64), identity_);
 		}
@@ -851,7 +850,6 @@ private:
 		targets.clear();
 		mark_lost(lost);
 		host_detail::replace_file(*io_, std::string(host_detail::layout_name), host_detail::encode_layout(identity_, options_.loops, next));
-		io_->sync_directory();
 		const auto old = generation_;
 		generation_ = next; loops_ = options_.loops;
 		scan();

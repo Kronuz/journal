@@ -168,13 +168,17 @@ inline std::string read_file(IO& io, std::string_view name, std::uint64_t maximu
 	detail::read_all(*file, 0, bytes);
 	return bytes;
 }
-// Writes `name.pending`, syncs it and renames it over `name`; the caller syncs the directory.
+// Writes `name.pending`, orders it and every earlier write ahead of its rename over `name`
+// (docs/mechanisms/record-order.md, T1-T2), then orders the rename ahead of later changes.
 inline void replace_file(IO& io, const std::string& name, std::string_view bytes) {
 	const auto pending = name + ".pending";
 	io.remove(pending);
 	auto file = io.create_exclusive(pending);
-	detail::write_all(*file, 0, bytes); detail::sync_file(io, *file); file.reset();
+	detail::write_all(*file, 0, bytes);
+	File* files[1]{file.get()};
+	io.order_files_and_directory(files); file.reset();
 	io.replace(pending, name);
+	io.order_files_and_directory({});
 }
 
 // The layout record: magic, the host's identity, L and the log generation, then a CRC.
