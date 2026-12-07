@@ -139,9 +139,14 @@ class ReclaimMutation final : public IOOperation {
 						advance();
 					} else {
 						file_.reset();
-						phase_ = Phase::Remove;
+						// The first removal follows an ordering point: the record that superseded
+						// the file precedes it (docs/mechanisms/record-order.md, L6 and O2).
+						phase_ = stats_.removed ? Phase::Remove : Phase::Order;
 					}
 				}
+				break;
+			case Phase::Order:
+				phase_ = Phase::Remove;
 				break;
 			case Phase::Remove:
 				++stats_.removed;
@@ -259,6 +264,9 @@ class ReclaimMutation final : public IOOperation {
 			request_.offset = written_;
 			request_.destination_bytes = std::span<char>(buffer_).subspan(written_, header_size_ - written_);
 			break;
+		case Phase::Order:
+			request_.kind = PrimitiveKind::OrderFiles;
+			break;
 		case Phase::Remove:
 			request_.kind = PrimitiveKind::Remove;
 			request_.source = name_;
@@ -270,7 +278,7 @@ class ReclaimMutation final : public IOOperation {
 			break;
 		}
 	}
-	enum class Phase { Scan, Next, Open, Size, Read, Remove, DirectorySync, Done };
+	enum class Phase { Scan, Next, Open, Size, Read, Order, Remove, DirectorySync, Done };
 	std::shared_ptr<IO> io_;
 	std::shared_ptr<detail::OwnerSession> owner_;
 	std::shared_ptr<DirectoryCursor> cursor_;
