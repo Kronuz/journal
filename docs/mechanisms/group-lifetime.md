@@ -82,9 +82,11 @@ removes that window:
      it reserves is named.
    - The turn carrying the publication flushes before its write and after its barrier
      (`TurnDriver::stage(..., flush)`): the artifacts, their names and every earlier turn are
-     durable before the record can be, and the record is durable before any later turn is
-     written and before the publication returns. So a cut leaves the record whole or as the
-     log's torn tail, which is no damage; nothing later in the log can make it damage.
+     durable before the record can be, and the record is durable before the publication
+     returns: the flush after the barrier is there for the return, since the next turn's
+     barrier already orders the record ahead of any later turn. So a cut leaves the record
+     whole or as the log's torn tail, which is no damage; nothing later in the log can make it
+     damage.
    The flags clear when the publication settles (`Host::founded`) or the founding is released. A
    found costs four device flushes over `create` plus checkpoint (two per founding table commit,
    two around the publication's turn); the cost is under "Cost".
@@ -234,3 +236,21 @@ and after the last; `reopen_distinct` closes 10,000 distinct groups once each an
 host's heap after 1,000, 5,000 and 10,000. All three read a heap counter that leaves out the memory
 disk's own allocations. Under TSan, whose runtime defines `operator new`, nothing is counted and the
 three say they skip their heap checks.
+
+`journal_found_bench DIR full|plain N` times one `Store::found` on `PosixIO`, from `found` to its
+publication's return (two 4 KiB artifacts, a neighbor's batch before each found). On this macOS
+host (APFS, where `IO::flush_device` is `F_FULLFSYNC`), two strict runs of 50 founds per mode,
+before the found's flushes (journal:76f7c2e, job 261206-220831-2eae16) and after
+(journal:69207c1, 261206-220827-30a428):
+
+| Mode | Before: median, p90 | After: median, p90 |
+|---|---|---|
+| plain | 1.10 ms, 1.43 ms (1.20, 1.49) | 83.8 ms, 86.5 ms (84.7, 88.9) |
+| full | 146 ms, 168 ms (186, 207) | 166 ms, 188 ms (167, 250) |
+
+In plain mode a found costs about 83 ms more, about 75 times as long, all of it the four device
+flushes (about 21 ms each here). In full mode the difference is within the run-to-run spread:
+its syncs already reach the media. Founding is rare (a re-found from a capture), so the found
+pays this once per group and no other path pays it. The numbers do not cover Linux, where each
+flush is a `syncfs` of the whole filesystem, which writes every other writer's dirty data too
+([sync-mode](sync-mode.md)); that cost is not measured here.

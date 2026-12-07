@@ -17,8 +17,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   entry (the next `found` hit their names). Now each table commit of a slot holding a founding
   flushes the device before its renames and after its directory sync, and the publication's
   turn flushes before its write and after its barrier (`TurnDriver::stage(..., flush)`): four
-  device flushes per found, measured in
-  [docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md#cost).
+  device flushes per found. On macOS APFS a plain-mode found takes 83.8 ms (median) where it
+  took 1.10 ms, about 83 ms more; full mode is within noise
+  ([docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md#cost)). Founding is
+  rare: once per re-founded group.
   `store_found_test power` and `power_one` cut the re-found's journal half in both modes, on
   two devices and on one, with distinct and equal ids.
 
