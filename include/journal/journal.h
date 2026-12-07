@@ -360,8 +360,10 @@ public:
 	std::uint64_t enqueue_turn(std::shared_ptr<IOOperation> operation, MutationToken token) {
 		if (!shared() || !turn_record_) { throw std::logic_error("no turn record staged"); }
 		auto record = std::move(*turn_record_); turn_record_.reset();
-		// A founding's publication, its first record, flushes the device around its turn.
-		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, founding_);
+		// A founding's publication, its first record, flushes the device around its turn; any other
+		// publication orders its artifacts ahead of its record (docs/mechanisms/record-order.md, L3).
+		const auto barrier = founding_ ? TurnBarrier::flushed : record.kind == TurnRecordKind::Checkpoint ? TurnBarrier::ordered : TurnBarrier::none;
+		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, barrier);
 		founded_ = std::exchange(founding_, false);  // only a checkpoint is staged while founding: the group's first record
 		return sequence;
 	}
@@ -469,7 +471,7 @@ private:
 		CheckpointTarget target{next, next};
 		if (shared()) {
 			if (!asynchronous) { throw std::logic_error("a shared journal publishes through its turn driver"); }
-			// Condition 25: the artifacts are sealed, so they and their names are durable.
+			// Condition 25: the artifacts are sealed, and the record's turn orders them ahead of it (enqueue_turn).
 			auto operation = std::shared_ptr<CheckpointMutation>(new CheckpointMutation(owned_backend(), owner_, std::move(retained),
 				{owner_->mutation_identity, owner_->mutation_sequence + 1, 1}, CheckpointMutation::Turn{}));
 			// covered_sequence is the frontier and no mutation is pending, so every batch record is in it.
