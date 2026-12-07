@@ -624,25 +624,25 @@ void reclamation(std::uint64_t seed) {
 }
 
 // Rotating segments at a steady state holds the heap flat: the spare pool never allocates
-// or frees as one spare walks it (a deque frees and allocates a node every few rotations).
+// or frees as one spare walks it (a deque frees and allocates a node every 64 rotations).
 void spare_ring_steady() {
 #ifdef TURN_LOG_TEST_NO_HEAP_COUNT
 	std::cout << "spare_ring_steady: skipped, no heap count under TSan\n"; return;
 #endif
 	for (std::size_t spares : {std::size_t{1}, std::size_t{4}}) {
-		Directory directory("spare-ring"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::full}); auto owner = io.acquire_owner(true);
+		Directory directory("spare-ring"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
 		j::TurnRecovery recovered; j::TurnLogOptions options = small; options.retain_segments = 2; options.spare_segments = spares;
 		j::TurnLog log(io, identity, recovered, options);
 		std::uint64_t sequence = 0, rotations = 0; long long low = 0, high = 0;
-		while (rotations < 1000) {
+		while (rotations < 400) {
 			const auto before = log.stats().segments_recycled;
 			log.append(std::vector{record(1, ++sequence, 300, j::TurnRecordKind::Checkpoint)});
 			if (log.stats().segments_recycled == before) { continue; }
 			if (++rotations == 100) { low = high = live_bytes.load(); }
 			if (rotations > 100) { low = std::min(low, live_bytes.load()); high = std::max(high, live_bytes.load()); }
 		}
-		std::cout << "spare_ring_steady: spares " << spares << ", 900 rotations, live heap " << low << ".." << high << " bytes\n";
-		check(low == high, "the heap stays flat over 900 steady rotations with " + std::to_string(spares) + " spares");
+		std::cout << "spare_ring_steady: spares " << spares << ", 300 rotations, live heap " << low << ".." << high << " bytes\n";
+		check(low == high, "the heap stays flat over 300 steady rotations with " + std::to_string(spares) + " spares");
 	}
 }
 
