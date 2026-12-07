@@ -53,9 +53,11 @@ class PublicationSteps {
 			result.offset = written_;
 			result.bytes = std::string_view(encoded_).substr(written_);
 			break;
-		case Phase::Sync:
-			result.kind = PrimitiveKind::Sync;
-			result.file = file_;
+		case Phase::Order:
+			// The manifest's bytes and every earlier write (batches, the generation, artifacts)
+			// precede its rename (docs/mechanisms/record-order.md, O1).
+			result.kind = PrimitiveKind::OrderFiles;
+			result.files = std::span<const std::shared_ptr<File>>(&file_, 1);
 			break;
 		case Phase::Replace:
 			result.kind = PrimitiveKind::Replace;
@@ -88,10 +90,10 @@ class PublicationSteps {
 			}
 			written_ += completion.count;
 			if (written_ == encoded_.size()) {
-				phase_ = Phase::Sync;
+				phase_ = Phase::Order;
 			}
 			break;
-		case Phase::Sync:
+		case Phase::Order:
 			phase_ = Phase::Replace;
 			break;
 		case Phase::Replace:
@@ -106,7 +108,7 @@ class PublicationSteps {
 	}
 
   private:
-	enum class Phase { Create, Write, Sync, Replace, DirectorySync, Done };
+	enum class Phase { Create, Write, Order, Replace, DirectorySync, Done };
 	std::string encoded_, temporary_;
 	std::shared_ptr<File> file_;
 	std::size_t written_ = 0;
