@@ -500,7 +500,7 @@ void failed_commit(bool released) {
 		Node node(disk);
 		node[a].checkpoint("a-state"); node[a].append("a-1");
 		if (released) { node[a].store.reset(); } else { node[a].checkpoint("a-state-2"); node[a].close(); }
-		disk.add_fault(fl::fault{fl::op::sync_directory, 1, EIO, false});
+		disk.add_fault(fl::fault{fl::op::sync_directory, 2, EIO, false});  // the first is the ordering point before the rename
 		bool threw = false;
 		try { node.host->delete_group(a); } catch (const std::exception&) { threw = true; }
 		disk.clear_faults();

@@ -59,18 +59,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		set_tests_properties(journal_host_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
 	# Store::found runs one entry per case: cut and the power cases cut every mutation x 18 crash
-	# outcomes. delete_tear fails while Host::delete_group's plain-mode commit can tear its shard.
+	# outcomes; delete_tear, the equal ids in plain mode, where an unordered delete tore its shard.
 	foreach(c whole cut refused abandoned failed_loop power power_one delete_tear)
 		add_test(NAME journal_store_found_${c} COMMAND journal_store_found_test ${c})
 		set_tests_properties(journal_store_found_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
-	set_tests_properties(journal_store_found_delete_tear PROPERTIES WILL_FAIL TRUE)
-	# crash_plain and crash_finish_plain fail while delete_group's plain-mode commits can tear.
+	# crash_plain and crash_finish_plain cut the delete in plain flush mode.
 	foreach(c reopen_empty stays_deleted crash crash_finish crash_plain crash_finish_plain refused loop_thread)
 		add_test(NAME journal_host_delete_${c} COMMAND journal_host_delete_test ${c})
 		set_tests_properties(journal_host_delete_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
-	set_tests_properties(journal_host_delete_crash_plain journal_host_delete_crash_finish_plain PROPERTIES WILL_FAIL TRUE)
 	# Placement runs one entry per case, and remap's crash points in eight shards that together
 	# cut every durable step: each entry stays well inside its timeout under TSan.
 	foreach(c map repartition_lost repartition_damaged retention damaged_absent)

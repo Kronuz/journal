@@ -27,6 +27,7 @@ Xapiand opens `plain`, and `full` under `--full-flush-ordering` (Xapiand PLAN D1
 | Artifact, manifest, table | `IO::sync_files`, `File::sync` | `fsync` each, then `F_FULLFSYNC` per device | `fsync` | `fsync` |
 | Namespace barrier | `IO::sync_directory` | directory `fsync`, then `F_FULLFSYNC` on `owner.lock` | directory `fsync` | `fsync` |
 | Turn log segment change | `IO::order_files_and_directory` | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |
+| A delete's table commits (`Host::delete_group`, and the open that finishes one) | `IO::order_files_and_directory`, before the renames and, when artifacts follow, after them | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |
 | On demand, `Host::flush_device()` | `IO::flush_device` | `F_FULLFSYNC` through `owner.lock` or the directory | the same | Linux `syncfs` on the directory; FreeBSD a directory `fsync`, no cache flush guaranteed on UFS |
 
 FreeBSD makes `fsync` everywhere, in both modes, and its AIO backend issues the run's barrier

@@ -280,13 +280,11 @@ void cut() {
 // The founded group reopens absent or whole by value, never lost or stored without its
 // checkpoint; the old group closed as it was or deleted; without the marker on one device, an
 // absent founded group leaves the old one closed; an absent group founds again whole, and a run
-// that returned reopens whole. In plain mode before the found's first device flush, the delete's
-// commit may tear the shard the old id falls in (the delete's own plain-mode outcome,
-// journal-delete-power-atomic): the old id reads lost with a damaged shard (entry incarnation 0),
-// and with equal ids that id is the founded one. `power` and `power_one` admit and count those
-// outcomes; `delete_tear` runs the equal ids in plain mode and fails on each.
+// that returned reopens whole. The delete's commits are ordered, so no cut tears the shard the
+// old id falls in (the old id reading lost, its entry incarnation 0, a damaged shard); with equal
+// ids that id is the founded one. `delete_tear` runs the equal ids in plain mode, where the tear
+// happened before the delete was ordered.
 const std::uint64_t old_group = 5;
-bool admit_torn_delete = true;
 struct Variant { bool plain, neighbor, equal, one_device; };
 std::string name_of(const Variant& v) {
 	return std::string(v.plain ? "plain" : "full") + (v.one_device ? ", one device" : ", two devices") + (v.equal ? ", equal ids" : ", distinct ids") + (v.neighbor ? ", neighbor" : ", alone");
@@ -354,24 +352,17 @@ void power_cut(const Variant& v) {
 	}
 	std::size_t absent = 0, stored = 0, torn = 0, failed_cuts = 0;
 	std::string failed_at;
-	// The cut at `at` fails operation `at`, which the counts include: the flushes that took effect
-	// before it are the ones the cut at `at - 1` counted. The marker's flush is not the found's.
-	const std::uint64_t marker_flushes = v.one_device ? 1 : 0;
-	std::uint64_t counted = 0, completed = 0;
 	for (std::uint64_t at = 0; at <= total; ++at) {
 		const auto before = failures;
-		const bool flushed = completed > marker_flushes;
 		for (int outcome = 0; outcome < 18; ++outcome) {
 			fl::filesystem disk = base.snapshot();
 			const auto where = name + ", cut at " + std::to_string(at) + " of " + std::to_string(total) + " outcome " + std::to_string(outcome) + ": ";
-			const auto flushes_before = disk.operations(fl::op::flush_device);
 			{
 				Node node(disk);
 				disk.power_off_after(at);
 				try { carry(node, v); check(at == total, where + "only the uncut run founds"); }
 				catch (const std::exception& error) { check(disk.powered_off(), where + "only the power cut fails the run, which threw " + error.what()); }
 			}
-			counted = disk.operations(fl::op::flush_device) - flushes_before;
 			fl::crash_policy policy{};
 			if (outcome == 16) { policy = {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}; }
 			if (outcome == 17) { policy = {fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh}; }
@@ -380,17 +371,16 @@ void power_cut(const Variant& v) {
 				const bool marker = v.one_device && marked(disk);
 				Node node(disk);
 				const auto old_status = node.host->status(old);
-				const bool torn_delete = v.plain && !flushed && old_status == j::GroupStatus::lost && node.host->entry(old).value_or(j::GroupEntry{1}).incarnation == 0;
-				if (torn_delete) {
+				if (old_status == j::GroupStatus::lost && node.host->entry(old).value_or(j::GroupEntry{1}).incarnation == 0) {
 					++torn;
-					check(admit_torn_delete, where + "the delete tore the shard of id " + std::to_string(old) + ", which reads lost");
-					if (v.equal) { continue; }
+					check(false, where + "the delete tore the shard of id " + std::to_string(old) + ", which reads lost");
+					continue;
 				}
 				const auto status = node.host->status(founded);
 				const bool old_closed = old_status == j::GroupStatus::closed && node.host->entry(old)->incarnation == old_entry->incarnation;
 				if (old_closed) { check(node.host->entry(old)->manifest == old_entry->manifest, where + "the old group stays closed at its checkpoint"); }
 				if (!v.equal) {
-					check(old_status == j::GroupStatus::none || old_status == j::GroupStatus::closed || torn_delete,
+					check(old_status == j::GroupStatus::none || old_status == j::GroupStatus::closed,
 						where + "the old group is closed or deleted, not status " + std::to_string(static_cast<int>(old_status)));
 				}
 				if (status == j::GroupStatus::stored) {
@@ -411,7 +401,6 @@ void power_cut(const Variant& v) {
 				check(whole(state), where + "an absent group founds again whole: " + describe(state));
 			} catch (const std::exception& error) { check(false, where + "the reopen threw " + error.what()); }
 		}
-		completed = counted;
 		if (failures != before) { ++failed_cuts; failed_at += " " + std::to_string(at); }
 	}
 	std::cout << "power " << name << ": " << total << " mutations, " << (total + 1) * 18 << " outcomes: " << absent << " absent, " << stored << " stored, torn by the delete " << torn
@@ -427,7 +416,6 @@ void power_on(bool one_device) {
 void power() { power_on(false); }
 void power_one() { power_on(true); }
 void delete_tear() {
-	admit_torn_delete = false;
 	for (const bool one_device : {false, true}) { power_cut({true, false, true, one_device}); }
 }
 
@@ -652,7 +640,7 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases{{"whole", founded_whole}, {"cut", cut}, {"refused", refused}, {"abandoned", abandoned}, {"failed_loop", failed_loop}, {"power", power}, {"power_one", power_one}, {"delete_tear", delete_tear}, {"trace", trace}};
 	for (const auto& [name, run] : cases) {
-		if (only.empty() ? name == "trace" || name == "delete_tear" : only != name) { continue; }  // delete_tear fails until the delete orders its shard
+		if (only.empty() ? name == "trace" : only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }
 	}
 	std::cout << checks << " store-found checks, " << failures << " failures\n";

@@ -1,4 +1,4 @@
-> Status: CURRENT (2026-12-01) how a Host deletes a closed or released group so its id starts
+> Status: CURRENT (2026-12-07) how a Host deletes a closed or released group so its id starts
 > empty again, `Host::delete_group` in `include/journal/host.h` and `Journal::create_shared` in
 > `include/journal/journal.h`.
 > Consumers: consensus (a replica removed from membership is released by `Driver::leave`, which
@@ -52,7 +52,8 @@ bound. A failed driver is refused because it breaks the first premise: its faile
 may be durable past `sequence`, and only the next open reads which are. The delete keeps the incarnation; the next create bumps it and starts at `F + 2`
 (`TurnDriver::retired` is `F + 1`, the open record a writer may hold).
 
-What an open finds after a power cut at each disk step of the delete:
+What an open finds after a power cut at each disk step of the delete, in either flush mode (the
+delete's commits are ordered; "Ordering" below):
 
 | Cut | The shard holds | The open finds |
 |---|---|---|
@@ -96,10 +97,11 @@ On the group's loop, synchronously:
    `std::system_error` with `EWOULDBLOCK` (the code `hold()` gives a busy group) while a hold of
    it is live or records of it are staged or in flight. Nothing is written.
 2. Commit the entry `deleted` with the floor `F` (`update`): the shard is written to `.pending`,
-   synced, renamed, and the directory synced. This is the delete's point of no return. The
-   loop's log then forgets the group.
+   synced as an ordering point, renamed, and the directory synced as another when artifacts
+   follow (`Order::around`), else plainly. This is the delete's point of no return. The loop's
+   log then forgets the group.
 3. Remove the artifacts in `[mark, high)` and sync the directory.
-4. Commit the entry with `mark = high`, so later opens probe no serial of it.
+4. Commit the entry with `mark = high` (`Order::before`), so later opens probe no serial of it.
 
 A power cut before step 2's rename is durable leaves the whole group: a closed one's record, a
 released one's records in the log, the artifacts, the floor. After it, the group is gone, and every open finishes a recorded delete:
@@ -115,6 +117,35 @@ so no Store acknowledges a record past `F` that the deleted entry would supersed
 the whole group or none of it. A later commit of its slot writes the entry as memory holds it,
 which is the whole group again. A failure in step 3 or 4 leaves it deleted, and the next open or
 create removes what is left.
+
+## Ordering
+
+A plain sync on macOS only pushes bytes and names into the drive's cache
+([sync-mode](sync-mode.md)), so without an ordering point a power cut may keep any of them and
+drop any other. Three orders matter to the delete, and each commit it makes holds them with
+`IO::order_files_and_directory`, an ordering point, in place of a sync (`Host::Order`):
+
+| Order | Broken, a cut keeps | Held by |
+|---|---|---|
+| a shard's bytes before its rename | the rename over torn bytes: the shard is damaged and every group of its slot reads `lost` | `before`: the `.pending` files' sync is an ordering point, in steps 2 and 4 and in the open's commit finishing a recorded delete (`mark_lost`) |
+| step 2's rename before step 3's removals | the group's old entry with its artifacts gone: a closed one recovers a checkpoint whose files are missing | `around`: step 2's directory sync is an ordering point; step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
+| step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's `before`, a device-wide barrier, orders the removals too |
+
+The open needs no other order: what it reads after a cut is what the disk kept. Each ordering
+point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on macOS full
+(where every sync already flushes, so a commit costs what it did), and `fsync` of the files and
+the directory on Linux and FreeBSD (one directory `fsync` more than before per commit).
+
+Only the delete's commits are ordered, not every table commit. An ordering point orders
+everything the host wrote before it, the group's last checkpoint record in the log included: once
+a later rename survives a cut, so does that record. Xapiand's strata re-found closes the old group
+while its index's commit at that checkpoint waits, unflushed, for the marker's device flush; with
+the close's commit ordered, every cut that keeps the close keeps its checkpoint ahead of the index,
+and strata's restart refuses "the index is older than the journal" (strata's two-disk sweep, jobs
+261202-093432-a9da74 and 261202-094932-1b6497, which ordered or flushed every commit). The delete
+runs after the marker's flush, so its ordering points never move the journal ahead of the index.
+A torn close, or any other unordered commit, still loses its slot under a plain-mode cut: plain
+mode promises no table commit but the found's and the delete's.
 
 ## Threads and holds
 
@@ -151,6 +182,13 @@ group's open entry and its log positions leave memory with the delete.
 - `crash_finish`: for each of those kinds, from every cut that leaves a recorded delete with
   artifacts on disk, a power cut after every mutation of the open that finishes it leaves the
   group gone.
+- `crash_plain` and `crash_finish_plain`: the same sweeps in plain flush mode, the base flushed
+  first, with ten crash draws per cut (eight seeds, the crash that keeps nothing unflushed, the
+  one that keeps everything written). Every cut is whole or gone by value; each kind's 19 cuts
+  give 137 whole and 63 gone. Without the ordering points (the parent commit) both fail.
+- `store_found_test delete_tear` and `power`: the delete then a found of the same id (strata's
+  re-found, its journal half), every cut in plain mode, on two devices and one: no cut tears the
+  delete's shard.
 - `refused`: a held open group, a released one with a record staged and then in flight, an
   unknown one, a deleted one, and a closed one with a live hold are refused with their errors
   and change nothing on disk; the record in flight at the refusal stays the group's. A first
