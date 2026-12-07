@@ -69,6 +69,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME journal_host_delete_${c} COMMAND journal_host_delete_test ${c})
 		set_tests_properties(journal_host_delete_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
+	# The record order (docs/mechanisms/record-order.md): one power-cut sweep per unsafe row, each
+	# case in plain and in full flush mode.
+	add_executable(journal_record_order_test test/record_order_test.cc)
+	target_link_libraries(journal_record_order_test PRIVATE journal::journal faultlab::faultlab)
+	foreach(c layout_new layout_repartition close commit_closes park transition block bounds lose open_killed checkpoint segment reclaim owned_append owned_checkpoint owned_reclaim)
+		foreach(m plain full)
+			add_test(NAME journal_record_order_${c}_${m} COMMAND journal_record_order_test ${c} ${m})
+			set_tests_properties(journal_record_order_${c}_${m} PROPERTIES TIMEOUT 600)
+		endforeach()
+	endforeach()
 	# Placement runs one entry per case, and remap's crash points in eight shards that together
 	# cut every durable step: each entry stays well inside its timeout under TSan.
 	foreach(c map repartition_lost repartition_damaged retention damaged_absent)
