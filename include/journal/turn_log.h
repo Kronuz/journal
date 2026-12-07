@@ -390,12 +390,13 @@ private:
 		}
 	};
 	// Releases segments from the oldest while no live record remains in them: recycled into
-	// the spare pool while it is short, removed otherwise. Only the oldest go, each ordered
-	// ahead of the next, so a power cut undoes only the newest of them and the turns left stay contiguous.
+	// the spare pool while it is short, removed otherwise. Each release follows an ordering point,
+	// so the turns that superseded its records precede it and it precedes the next: a power cut
+	// undoes only the newest of them and the turns left stay contiguous (record-order.md, L5).
 	void reclaim() {
 		bool changed = false;
 		while (!data_segments_.empty() && *data_segments_.begin() != segment_ && !live_counts_.contains(*data_segments_.begin())) {
-			if (changed) { io_.order_files_and_directory({}); }
+			io_.order_files_and_directory({});
 			const auto oldest = *data_segments_.begin();
 			data_segments_.erase(data_segments_.begin()); readers_.erase(oldest);
 			if (spares_.size() < options_.spare_segments) {
