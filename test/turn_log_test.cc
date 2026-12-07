@@ -38,7 +38,17 @@
 #include <new>
 
 // Live heap bytes, for the steady rotation case: each block carries its size ahead of it.
-namespace { std::atomic<long long> live_bytes{0}; constexpr std::size_t header = alignof(std::max_align_t); }
+// TSan's runtime defines the global operator new itself, so the count is off there.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TURN_LOG_TEST_NO_HEAP_COUNT 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define TURN_LOG_TEST_NO_HEAP_COUNT 1
+#endif
+namespace { std::atomic<long long> live_bytes{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
+#ifndef TURN_LOG_TEST_NO_HEAP_COUNT
 void* operator new(std::size_t size) {
 	auto* block = static_cast<unsigned char*>(std::malloc(size + header));
 	if (!block) { throw std::bad_alloc(); }
@@ -51,6 +61,7 @@ void operator delete(void* p) noexcept {
 	live_bytes -= static_cast<long long>(*reinterpret_cast<std::size_t*>(block)); std::free(block);
 }
 void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
+#endif
 
 namespace j = kronuz::journal;
 namespace d = j::turn_log_detail;
@@ -615,6 +626,9 @@ void reclamation(std::uint64_t seed) {
 // Rotating segments at a steady state holds the heap flat: the spare pool never allocates
 // or frees as one spare walks it (a deque frees and allocates a node every few rotations).
 void spare_ring_steady() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "spare_ring_steady: skipped, no heap count under TSan\n"; return;
+#endif
 	for (std::size_t spares : {std::size_t{1}, std::size_t{4}}) {
 		Directory directory("spare-ring"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::full}); auto owner = io.acquire_owner(true);
 		j::TurnRecovery recovered; j::TurnLogOptions options = small; options.retain_segments = 2; options.spare_segments = spares;
