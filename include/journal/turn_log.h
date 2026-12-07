@@ -34,6 +34,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -41,7 +42,6 @@
 #include <optional>
 #include <set>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -429,7 +429,7 @@ private:
 	}
 	void begin_segment() {
 		if (spares_.empty()) { spares_.push_back(preallocate()); ++stats_.prepared_inline; }
-		file_ = spares_.pop_front();
+		file_ = std::move(spares_.front()); spares_.pop_front();
 		segment_ = next_segment_ - 1 - spares_.size(); offset_ = 0; partial_.clear();
 		data_segments_.insert(segment_);
 	}
@@ -469,27 +469,8 @@ private:
 	}
 	TurnRecovery recover(const TurnLogGroups& known);
 
-	// Spare segment files in segment order: a fixed ring, so rotating segments never allocates.
-	class Spares {
-	public:
-		explicit Spares(std::size_t capacity) : slots_(std::max<std::size_t>(capacity, 1)) {}
-		std::size_t size() const noexcept { return size_; }
-		bool empty() const noexcept { return size_ == 0; }
-		void push_back(std::unique_ptr<File> file) {
-			if (size_ == slots_.size()) { throw std::logic_error("turn log spare ring is full"); }
-			slots_[(head_ + size_) % slots_.size()] = std::move(file); ++size_;
-		}
-		std::unique_ptr<File> pop_front() {
-			auto file = std::move(slots_[head_]); head_ = (head_ + 1) % slots_.size(); --size_;
-			return file;
-		}
-
-	private:
-		std::vector<std::unique_ptr<File>> slots_; std::size_t head_ = 0, size_ = 0;
-	};
-
 	IO& io_; Identity identity_; TurnLogOptions options_;
-	std::unique_ptr<File> file_; Spares spares_{options_.spare_segments};
+	std::unique_ptr<File> file_; std::deque<std::unique_ptr<File>> spares_;
 	std::uint64_t epoch_ = 0, turn_ = 0, segment_ = 0, offset_ = 0, next_segment_ = 1, highest_segment_ = 0;
 	std::map<std::uint64_t, std::uint64_t> sequences_; std::set<std::uint64_t> lost_;
 	std::map<std::uint64_t, std::map<std::uint64_t, Live>> index_; std::map<std::uint64_t, std::size_t> live_counts_;
