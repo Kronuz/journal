@@ -545,7 +545,9 @@ struct Workload {
 		for (auto n = random() % 2 + 1; n; --n) {
 			const auto group = random() % 5 + 1;
 			auto& sequence = next.try_emplace(group, log.sequence(group)).first->second;
-			batch.push_back(record(group, ++sequence, random() % largest + 1, random() % 5 ? j::TurnRecordKind::Batch : j::TurnRecordKind::Checkpoint));
+			const auto size = random() % largest + 1;
+			const auto kind = random() % 5 ? j::TurnRecordKind::Batch : j::TurnRecordKind::Checkpoint;
+			batch.push_back(record(group, ++sequence, size, kind));
 		}
 		return batch;
 	}
