@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
 			j::Store store(host, 2 + i, limits);
 			store.found(identity(2 + i), 41);
 			commit(host); ready(store);
-			auto id = store.reserve_replacement(1024, 1u << 20);
+			auto id = store.reserve_replacement(artifact.size(), artifact.size());
 			store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, artifact); store.finish_artifact(*id);
 			store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, artifact); store.finish_artifact(*id);
 			auto publication = store.begin_publication(*id, 41);
