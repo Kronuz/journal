@@ -6,6 +6,23 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-07
+
+### Changed
+
+- `Host::delete_group` leaves the group whole or gone under a power cut in every flush mode. Plain
+  mode on macOS only pushes a sync into the drive's cache, so a cut could keep the delete's shard
+  rename without its bytes, keep the rename of an earlier unflushed commit of its slot (a close,
+  as strata's re-found leaves it) over torn bytes, or keep a split node's removal without one of
+  its children: the id, and its slot mates, reopened `lost`. Now the delete flushes the device
+  before its first write, and its two table commits (and the open's commit finishing a recorded
+  delete) make their files' sync and directory sync ordering points. On macOS APFS a plain-mode
+  delete takes 27.5 ms (median) where it took 1.40 ms; full mode 128 ms where it took 106 ms
+  ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md#cost)). No other commit gains
+  a flush or an ordering point. `host_delete_test crash_plain`, `crash_finish_plain` and
+  `crash_split_plain` cut every mutation in plain mode, ten draws per cut; three of their kinds
+  leave the slot's close unflushed right before the delete.
+
 ## 2026-12-02
 
 ### Changed

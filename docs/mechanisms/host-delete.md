@@ -168,10 +168,30 @@ nothing once the first commit publishes its range (a deleted entry publishes `[h
 
 ## Cost
 
-Two shard commits (each one 4 KiB-bounded write, one file sync, one directory sync), one probe and
-unlink per serial in `[mark, high)`, and one more directory sync. On disk the deleted entry takes
+One device flush, two ordered shard commits (each one 4 KiB-bounded write, its files' sync and
+its directory sync as ordering points), one probe and unlink per serial in `[mark, high)`, and one
+more directory sync. A delete without artifacts makes one commit. On disk the deleted entry takes
 45 bytes of its shard, less than the closed entry it replaces; in memory, nothing: a released
 group's open entry and its log positions leave memory with the delete.
+
+`journal_delete_bench DIR full|plain N` times one `Host::delete_group` on `PosixIO`: a group with
+two 4 KiB artifacts, closed at its checkpoint, then deleted, beside a neighbor's batch. On this
+macOS host (APFS, where the flush is `F_FULLFSYNC`), two strict runs of 50 deletes per mode, before
+the flush and the ordering points (journal:1c7dab5, jobs 261207-034053-0fb335, -034055-fbd39b,
+-034058-bdd0c8, -034100-e9dc87) and after (journal:416c509, 261207-044301-486b77, -044306-694b0f,
+-044310-6ecd28, -044313-17455b):
+
+| Mode | Before: median, p90 (run 2) | After: median, p90 (run 2) |
+|---|---|---|
+| plain | 1.40 ms, 1.46 ms (1.76, 2.20) | 27.5 ms, 29.6 ms (27.9, 31.0) |
+| full | 106 ms, 108 ms (105, 107) | 128 ms, 131 ms (126, 132) |
+
+In plain mode a delete costs about 26 ms more, about 17 times as long: the flush (about 21 ms
+here, as each of the found's four) and the four ordering points (`F_BARRIERFSYNC`). In full mode
+it costs about 21 ms more, 20%: the flush is one more `F_FULLFSYNC`, and each ordered commit one
+more directory sync. A delete runs once per deleted incarnation (strata's re-found, an
+application's drop), never on a write path. Linux is not measured, where the flush is a `syncfs`
+of the whole filesystem ([sync-mode](sync-mode.md)).
 
 ## Tests
 
