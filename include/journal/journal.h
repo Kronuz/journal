@@ -362,8 +362,8 @@ public:
 		auto record = std::move(*turn_record_); turn_record_.reset();
 		// A founding's publication, its first record, flushes the device around its turn; any other
 		// publication orders its artifacts ahead of its record (docs/mechanisms/record-order.md, L3).
-		const auto barrier = founding_ ? TurnBarrier::flushed : record.kind == TurnRecordKind::Checkpoint ? TurnBarrier::ordered : TurnBarrier::none;
-		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, barrier);
+		const auto order = founding_ ? TurnOrder::flushed : record.kind == TurnRecordKind::Checkpoint ? TurnOrder::ordered : TurnOrder::none;
+		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, order);
 		founded_ = std::exchange(founding_, false);  // only a checkpoint is staged while founding: the group's first record
 		return sequence;
 	}

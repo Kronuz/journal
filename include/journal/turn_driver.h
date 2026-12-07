@@ -54,7 +54,7 @@ class TurnDriver;
 // artifacts, docs/mechanisms/record-order.md L3); or a device flush before it and after its
 // barrier, so in every flush mode what precedes the turn is durable before it, and the turn
 // before any later one and before its operations complete (a founding's first publication).
-enum class TurnBarrier : std::uint8_t { none, ordered, flushed };
+enum class TurnOrder : std::uint8_t { none, ordered, flushed };
 
 // A durable() wait whose group closed (TurnDriver::forget) before its record was durable: the
 // record is never written, so it is never acknowledged.
@@ -267,14 +267,14 @@ public:
 	// at that turn's barrier with the token it was staged with. A record no segment holds is
 	// refused at the next turn: its operation, and those of its group's later records, fail with
 	// std::length_error, and so do durable() waits on them, until the group is forgotten or evicted.
-	// The record's turn makes the strongest `barrier` of its records (TurnBarrier).
+	// The record's turn makes the strongest `order` of its records (TurnOrder).
 	// Returns the record's sequence.
-	std::uint64_t stage(TurnRecord record, std::shared_ptr<IOOperation> operation = {}, MutationToken token = {}, TurnBarrier barrier = TurnBarrier::none) {
+	std::uint64_t stage(TurnRecord record, std::shared_ptr<IOOperation> operation = {}, MutationToken token = {}, TurnOrder order = TurnOrder::none) {
 		if (log_failed_) { throw std::logic_error("turn driver failed"); }
 		if (sealing_) { throw std::logic_error("a sealer cannot stage records"); }
 		const auto group = record.group, sequence = record.sequence;
 		if (sequence <= retired(group)) { throw std::logic_error("a record reuses a sequence its group's closed incarnation retired"); }
-		pending_.push_back({std::move(record), std::move(operation), token, false, {}, barrier});
+		pending_.push_back({std::move(record), std::move(operation), token, false, {}, order});
 		{
 			std::lock_guard hold(sealers_mutex_);
 			if (auto found = sealers_.find(group); found != sealers_.end()) { found->second.staged = sequence; mark(found->second); }
@@ -517,13 +517,13 @@ private:
 		const auto take = used <= whole_room() ? records.size() : log_.fitting(records);
 		for (std::size_t i = take; i < records.size(); ++i) { pending_[i].record = std::move(records[i]); }
 		records.resize(take);
-		auto barrier = TurnBarrier::none;
-		for (std::size_t i = 0; i < take; ++i) { barrier = std::max(barrier, pending_[i].barrier); }
-		const bool flush = barrier == TurnBarrier::flushed;
+		auto order = TurnOrder::none;
+		for (std::size_t i = 0; i < take; ++i) { order = std::max(order, pending_[i].order); }
+		const bool flush = order == TurnOrder::flushed;
 		try {
 			if (before_turn_) { before_turn_(); }
 			if (flush) { io_.flush_device(); }
-			else if (barrier == TurnBarrier::ordered) { io_.order_files_and_directory({}); }
+			else if (order == TurnOrder::ordered) { io_.order_files_and_directory({}); }
 		} catch (...) {
 			for (std::size_t i = 0; i < take; ++i) { pending_[i].record = std::move(records[i]); }
 			fail(std::current_exception()); throw;
@@ -702,7 +702,7 @@ private:
 	}
 
 	// `sealer` sealed the record; null for a staged one.
-	struct Pending { TurnRecord record; std::shared_ptr<IOOperation> operation; MutationToken token; bool submitted = false; std::shared_ptr<Sealer> sealer; TurnBarrier barrier = TurnBarrier::none; };
+	struct Pending { TurnRecord record; std::shared_ptr<IOOperation> operation; MutationToken token; bool submitted = false; std::shared_ptr<Sealer> sealer; TurnOrder order = TurnOrder::none; };
 	static void finish(Pending& item, std::exception_ptr error) noexcept {
 		if (!item.operation) { return; }
 		MutationCompletion completion; completion.token = item.token; completion.error = error;
