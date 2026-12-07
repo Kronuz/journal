@@ -24,10 +24,10 @@ Xapiand opens `plain`, and `full` under `--full-flush-ordering` (Xapiand PLAN D1
 |---|---|---|---|---|
 | Turn barrier, `commit()` | `IO::sync_data_files`, one file | `F_FULLFSYNC` | `fsync` | `fdatasync` |
 | Turn barrier, `run()` | `SyncData` primitive: the queue's worker calls `File::sync_data` on the file | `F_FULLFSYNC` | `fsync` | io_uring's own `fdatasync` |
-| Artifact, manifest, table | `IO::sync_files`, `File::sync` | `fsync` each, then `F_FULLFSYNC` per device | `fsync` | `fsync` |
+| Artifact, the owned journal's data and generation files | `IO::sync_files`, `File::sync` | `fsync` each, then `F_FULLFSYNC` per device | `fsync` | `fsync` |
 | Namespace barrier | `IO::sync_directory` | directory `fsync`, then `F_FULLFSYNC` on `owner.lock` | directory `fsync` | `fsync` |
-| Turn log segment change | `IO::order_files_and_directory` | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |
-| A delete (`Host::delete_group`, and the open that finishes one) | `IO::flush_device` once first (`delete_group` only), then each table commit `Host::Order::ordered`: `IO::order_files_and_directory` before and after the renames. Every other table commit is `Order::none`: the rows above | `F_FULLFSYNC`; each commit `fsync` each, then `F_FULLFSYNC` | `F_FULLFSYNC`; each commit `fsync` each, then one `F_BARRIERFSYNC` | the flush as below; each commit `fsync` each and the directory |
+| Ordering point: a table commit and the layout (before and after the renames), the owned manifest (before its rename), a checkpoint publication's turn (before its write), a segment release and a reclaim's first removal (before them), an open (first) ([record-order](record-order.md)) | `IO::order_files_and_directory` | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |
+| A delete (`Host::delete_group`) | `IO::flush_device` once first, then its ordered commits | `F_FULLFSYNC` | `F_FULLFSYNC` | the flush as below |
 | On demand, `Host::flush_device()` | `IO::flush_device` | `F_FULLFSYNC` through `owner.lock` or the directory | the same | Linux `syncfs` on the directory; FreeBSD a directory `fsync`, no cache flush guaranteed on UFS |
 
 FreeBSD makes `fsync` everywhere, in both modes, and its AIO backend issues the run's barrier

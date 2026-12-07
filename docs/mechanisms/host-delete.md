@@ -98,11 +98,11 @@ On the group's loop, synchronously:
    it is live or records of it are staged or in flight. Nothing is written.
 2. Flush the device (a failure throws `EIO` and changes nothing: a staged close stays staged),
    withdraw the group's staged close, then commit the entry `deleted` with the floor `F` (`update`,
-   `Order::ordered`): the shard is written to `.pending`, synced as an ordering point, renamed,
+   ordered, as every table commit is): the shard is written to `.pending`, synced as an ordering point, renamed,
    and the directory synced as another. This is the delete's point of no return. The loop's log
    then forgets the group.
 3. Remove the artifacts in `[mark, high)` and sync the directory.
-4. Commit the entry with `mark = high` (`Order::ordered`), so later opens probe no serial of it.
+4. Commit the entry with `mark = high` (ordered), so later opens probe no serial of it.
 
 A power cut before step 2's rename is durable leaves the whole group: a closed one's record, a
 released one's records in the log, the artifacts, the floor. After it, the group is gone, and every open finishes a recorded delete:
@@ -125,7 +125,8 @@ A plain sync on macOS only pushes bytes and names into the drive's cache
 ([sync-mode](sync-mode.md)), so without an ordering point a power cut may keep any of them and
 drop any other. Four orders matter to the delete. It holds the first with one device flush
 (`IO::flush_device`) before it writes anything, and the others by making each of its commits'
-syncs an ordering point (`IO::order_files_and_directory`, `Host::Order::ordered`):
+syncs an ordering point (`IO::order_files_and_directory`), as every table commit's are
+([record-order](record-order.md)):
 
 | Order | Broken, a cut keeps | Held by |
 |---|---|---|
@@ -135,28 +136,22 @@ syncs an ordering point (`IO::order_files_and_directory`, `Host::Order::ordered`
 | step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's ordering point, device-wide, orders the removals too |
 
 After a power cut the open reads what the disk kept, and its finishing commit orders its own
-removals and rename as step 4 does. After a process kill it does not: step 2's rename may still
-be only in the drive's cache, and a power cut during the finishing open may keep its artifact
-removals without that rename, a whole group whose checkpoint names missing files. That kill
-followed by a power cut fails in full mode too, before this order (job 261207-041454-4cd435),
-and is open.
+removals and rename as step 4 does. After a process kill step 2's rename may still be only in
+the drive's cache, so the open begins with an ordering point ([record-order](record-order.md),
+T13): its artifact removals never reach the disk ahead of that rename, in either mode.
 
 Each ordering point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on
 macOS full (where every sync already flushes), and `fsync` of the files and the directory on
 Linux and FreeBSD; an ordered commit syncs the directory once more than a plain one on every
 platform. The flush is `F_FULLFSYNC` on macOS in either mode and `syncfs` on Linux.
 
-Only the delete's commits are ordered, and only the delete flushes, not every table commit. An
-ordering point or a flush makes everything the host wrote before it durable first, the group's
-last checkpoint record in the log included. Xapiand's strata re-found closes the old group while
-its index's commit at that checkpoint waits, unflushed, for the marker's device flush; with the
-close's commit ordered, every cut that keeps the close keeps its checkpoint ahead of the index,
-and strata's restart refuses "the index is older than the journal" (strata's two-disk sweep, jobs
-261202-093432-a9da74 and 261202-094932-1b6497, which ordered or flushed every commit). The delete
-runs after the marker's flush, so its flush and ordering points never move the journal ahead of
-the index. A cut before the delete's first mutation is not the delete's: there an unflushed
-close, or any other unordered commit, still loses its slot, since plain mode promises no table
-commit but the found's and the delete's.
+Every table commit is ordered ([record-order](record-order.md)); only the delete and the found
+flush the device. A flush makes everything the host wrote before it durable, the group's last
+checkpoint record in the log included. Xapiand's strata re-found closes the old group while its
+index's commit at that checkpoint waits, unflushed, for the marker's device flush; the delete
+runs after the marker's flush, so its flush never moves the journal ahead of the index. Since
+the close's commit is ordered too, a cut before the delete's first mutation keeps that close
+whole, old or new, and the flush is no longer what holds the first order above.
 
 ## Threads and holds
 

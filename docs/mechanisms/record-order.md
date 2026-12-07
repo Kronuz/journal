@@ -85,3 +85,31 @@ mode and the cut that leaves the record naming a missing or torn file.
 In full mode each ordering point is `F_FULLFSYNC` with a directory `fsync`, so the fixes add a
 directory `fsync` where they replace a sync and one device flush where they add a point; on Linux
 an `fsync` of the files and the directory.
+
+## Tests
+
+`test/record_order_test.cc`, one CTest entry per case and mode (`journal_record_order_<case>_<mode>`).
+Each case runs an operation on a disk whose device was flushed, cuts the power after each of its
+mutations under twelve crash draws (eight sector-tearing seeds; nothing unflushed kept;
+everything written kept; every name kept with unordered bytes old; durable names with every byte
+fresh), reopens, and checks by value that every group recovers a state it held, its every
+acknowledged record and the operation whole or absent, and reads every file its records name.
+
+| Case | Rows | The operation |
+|---|---|---|
+| `layout_new` | T1 | a new host, then a group's first batch |
+| `layout_repartition` | T2 | an open with two loops over a one-loop host |
+| `close` | T3 | a's close |
+| `commit_closes` | T4 | a's staged close, committed |
+| `park` | T5 | a released, then parked |
+| `transition` | T6 | a new group's first batch; closed c reopened with a batch |
+| `block` | T7, L3 | the first checkpoint of a group with no serial block |
+| `bounds` | T8 | the first open after damage bounds a group |
+| `lose` | T9, T10 | the bounded group's reader loses it, with its artifacts |
+| `open_killed` | T13 | a delete killed after each mutation, then the open that finishes it |
+| `checkpoint` | L3 | a checkpoint of a group with a block |
+| `segment` | L5 | a checkpoint whose turn releases the oldest segment |
+| `reclaim` | L6 | a checkpoint, then the reclaim of the old artifacts |
+| `owned_append` | O1 | an owned journal's append |
+| `owned_checkpoint` | O1 | an owned journal's checkpoint |
+| `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |
