@@ -239,13 +239,14 @@ void park(bool plain) {
 		check(node.host->park(0) >= 1, "the park closes a");
 	}, [](fl::filesystem& disk, const std::string& at) { Node node(disk); expect_mates(node, at); });
 }
-// T6: a create's and a reopen's commits, before the turn with each group's first record.
+// T6: a create's and a reopen's commits, before the turn with each group's first record. A new
+// group may recover created and empty: its create is a record of its own, its batch unacknowledged.
 void transition(bool plain) {
 	sweep("transition, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) {
 		Node node(disk); node[n].append("n-1"); node[c].append("c-1");
 	}, [](fl::filesystem& disk, const std::string& at) {
 		Node node(disk);
-		expect(node, n, {State{"", {"n-1"}}}, at, true);
+		expect(node, n, {State{}, State{"", {"n-1"}}}, at, true);
 		expect(node, c, {c_state, State{"c-state", {"c-1"}}}, at);
 		expect_mates(node, at, c);
 	});
@@ -302,10 +303,10 @@ void segment(bool plain) {
 		check(released() > start, "the checkpoint's turn releases a segment");
 	}, [before](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, {before, State{"s-new", {}}}, at); });
 }
-// T1: a new host's layout, then its first group.
+// T1: a new host's layout, then its first group (absent, created and empty, or with its batch).
 void layout_new(bool plain) {
 	sweep("layout_new, " + mode_name(plain), settled_disk(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[a].append("a-1"); },
-		[](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, {State{"", {"a-1"}}}, at, true); });
+		[](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, {State{}, State{"", {"a-1"}}}, at, true); });
 }
 // T2: a re-partition from one loop to two.
 void layout_repartition(bool plain) {
@@ -361,7 +362,7 @@ fl::filesystem bounded_base(bool plain) {
 	auto disk = host_base(plain);
 	const std::string damaged(3000, 'Q');
 	{ Node node(disk); node[d].checkpoint("d-state"); node[d].append(damaged); node[d].append("d-2"); }
-	const auto [name, position] = find(disk, damaged);
+	const auto [name, position] = find(disk, damaged.substr(0, 200));  // block headers split the whole run
 	check(!name.empty(), "d's batch is in a segment");
 	// A byte of a block the batch fills, past its header sector: the block's manifest names d alone.
 	const auto block_data = j::turn_log_detail::data_bytes(turn_options.block_bytes);
