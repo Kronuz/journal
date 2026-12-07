@@ -33,6 +33,24 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <atomic>
+#include <cstdlib>
+#include <new>
+
+// Live heap bytes, for the steady rotation case: each block carries its size ahead of it.
+namespace { std::atomic<long long> live_bytes{0}; constexpr std::size_t header = alignof(std::max_align_t); }
+void* operator new(std::size_t size) {
+	auto* block = static_cast<unsigned char*>(std::malloc(size + header));
+	if (!block) { throw std::bad_alloc(); }
+	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size);
+	return block + header;
+}
+void operator delete(void* p) noexcept {
+	if (!p) { return; }
+	auto* block = static_cast<unsigned char*>(p) - header;
+	live_bytes -= static_cast<long long>(*reinterpret_cast<std::size_t*>(block)); std::free(block);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
 namespace j = kronuz::journal;
 namespace d = j::turn_log_detail;
@@ -594,6 +612,26 @@ void reclamation(std::uint64_t seed) {
 	check(files <= options.retain_segments + 1 + options.spare_segments + 1, "segment files stay bounded across reopenings");
 }
 
+// Rotating segments at a steady state holds the heap flat: the spare pool never allocates
+// or frees as one spare walks it (a deque frees and allocates a node every few rotations).
+void spare_ring_steady() {
+	for (std::size_t spares : {std::size_t{1}, std::size_t{4}}) {
+		Directory directory("spare-ring"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::full}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options = small; options.retain_segments = 2; options.spare_segments = spares;
+		j::TurnLog log(io, identity, recovered, options);
+		std::uint64_t sequence = 0, rotations = 0; long long low = 0, high = 0;
+		while (rotations < 1000) {
+			const auto before = log.stats().segments_recycled;
+			log.append(std::vector{record(1, ++sequence, 300, j::TurnRecordKind::Checkpoint)});
+			if (log.stats().segments_recycled == before) { continue; }
+			if (++rotations == 100) { low = high = live_bytes.load(); }
+			if (rotations > 100) { low = std::min(low, live_bytes.load()); high = std::max(high, live_bytes.load()); }
+		}
+		std::cout << "spare_ring_steady: spares " << spares << ", 900 rotations, live heap " << low << ".." << high << " bytes\n";
+		check(low == high, "the heap stays flat over 900 steady rotations with " + std::to_string(spares) + " spares");
+	}
+}
+
 // The two-step append a completion driver uses: one turn in flight; nothing visible until
 // its barrier returns; a failed write fails the log.
 void staged_turns() {
@@ -696,7 +734,7 @@ int main(int argc, char** argv) {
 		{"earlier_turn_damage", earlier_turn_damage}, {"large_header_damage", large_header_damage}, {"large_header_tear", large_header_tear},
 		{"newest_turn_damage", newest_turn_damage}, {"sector_verdicts", sector_verdicts}, {"stale_alias", stale_alias},
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
-		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}};
+		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady}};
 	bool ran = false;
 	if (only == "cost") { cost(); ran = true; }
 	for (const auto& [name, run] : cases) {
