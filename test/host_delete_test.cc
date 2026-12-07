@@ -320,21 +320,26 @@ void stays_deleted(bool released) {
 	check(node.recover(e) == State{"e-state", {}}, "the slot mate keeps its checkpoint after the re-partition" + at);
 }
 
+// A table commit of the delete's slot made right before it, unflushed, as strata's two-disk
+// re-found does (it flushes only its index device): none, a's close (now, or deferred and then
+// commit_closes), or slot mate c's close.
+enum class Late { none, close, deferred, mate };
 // The base disk of the crash cases: a closed with two checkpoints' artifacts, or released with a
-// batch after its last checkpoint; b open with batches in its shard; c closed in its shard. In
-// plain mode the device is flushed after it, so a cut loses only what the delete wrote.
-struct Base { fl::filesystem disk; bool released = false; std::uint64_t a = 0, b = 0, c = 0; std::set<std::string> artifacts; State whole; };
-void populate(Base& base, bool released, bool plain) {
+// batch after its last checkpoint; b open with batches in its shard; c closed in its shard. A
+// close that `late` names is left to prepare(). In plain mode the device is flushed after it, so
+// a cut loses only what the run writes after the base.
+struct Base { fl::filesystem disk; bool released = false; Late late = Late::none; std::uint64_t a = 0, b = 0, c = 0; std::set<std::string> artifacts; State whole; };
+void populate(Base& base, bool released, bool plain, Late late = Late::none) {
 	const auto ids = slot_mates(1, 3);
-	base.released = released; base.a = ids[0]; base.b = ids[1]; base.c = ids[2];
+	base.released = released; base.late = late; base.a = ids[0]; base.b = ids[1]; base.c = ids[2];
 	if (plain) { base.disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos); }
 	{
 		Node node(base.disk);
 		node[base.a].checkpoint("a-old"); node[base.a].append("a-1"); node[base.a].checkpoint("a-state");
 		if (released) { node[base.a].append("a-2"); base.whole = State{"a-state", {"a-2"}}; }
-		else { node[base.a].close(); base.whole = State{"a-state", {}}; }
+		else { if (late != Late::close && late != Late::deferred) { node[base.a].close(); } base.whole = State{"a-state", {}}; }
 		node[base.b].checkpoint("b-state"); node[base.b].append("b-1"); node[base.b].append("b-2");
-		node[base.c].checkpoint("c-state"); node[base.c].close();
+		node[base.c].checkpoint("c-state"); if (late != Late::mate) { node[base.c].close(); }
 		base.artifacts = node.files(base.a);
 	}
 	fl::io(base.disk).flush_device();
@@ -347,7 +352,9 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 	{
 		Node node(disk);
 		const auto status = node.status(base.a);
-		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed)) {
+		// A late close a cut lost leaves a stored, as it was before the close.
+		const bool late_close = base.late == Late::close || base.late == Late::deferred;
+		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed) || (late_close && status == j::GroupStatus::stored)) {
 			check(node.files(base.a) == base.artifacts, "a whole group keeps every artifact: " + at);
 			State state;
 			try { state = node.recover(base.a); } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
@@ -362,7 +369,8 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 			check(false, "group a is whole or gone, never another status (" + std::to_string(static_cast<int>(status)) + "): " + at);
 		}
 		check(node.recover(base.b) == State{"b-state", {"b-1", "b-2"}}, "b keeps every acknowledged record: " + at);
-		check(node.status(base.c) == j::GroupStatus::closed && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
+		const auto c_status = node.status(base.c);
+		check((c_status == j::GroupStatus::closed || (base.late == Late::mate && c_status == j::GroupStatus::stored)) && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
 		if (gone) { node[base.a].append("again"); }
 	}
 	if (gone) {
@@ -372,8 +380,14 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 	}
 	return gone;
 }
-// Ends a released group's Store as `how` says (release), on a host open on the crash disk.
-void prepare(Node& node, const Base& base, Release how) { if (base.released) { release(node, base.a, how); } }
+// Ends a released group's Store as `how` says (release), or runs the late close, on a host open
+// on the crash disk.
+void prepare(Node& node, const Base& base, Release how) {
+	if (base.released) { release(node, base.a, how); }
+	if (base.late == Late::close) { node[base.a].close(); }
+	if (base.late == Late::deferred) { node[base.a].open().close({}, j::Close::deferred); node[base.a].store.reset(); node.host->commit_closes(); }
+	if (base.late == Late::mate) { node[base.c].close(); }
+}
 // The mutations a delete of a makes on a host open on a snapshot of the base disk.
 std::uint64_t deleting(const Base& base, Release how) {
 	auto disk = base.disk.snapshot();
@@ -392,9 +406,11 @@ std::optional<j::GroupEntry> filed(fl::filesystem& disk, std::uint64_t group) {
 	if (auto found = entries.find(group); found != entries.end()) { return found->second; }
 	return std::nullopt;
 }
-// The kinds of group a delete takes: closed, and released each way.
-struct Kind { bool released; Release how; std::string name; };
-const std::vector<Kind> kinds{{false, Release::at_open, "closed"}, {true, Release::unsettled, "released unsettled"}, {true, Release::settled, "released settled"}, {true, Release::at_open, "released at open"}};
+// The kinds of group a delete takes: closed, and released each way; closed with a late close.
+struct Kind { bool released; Release how; std::string name; Late late = Late::none; };
+const std::vector<Kind> kinds{{false, Release::at_open, "closed"}, {true, Release::unsettled, "released unsettled"}, {true, Release::settled, "released settled"},
+	{true, Release::at_open, "released at open"}, {false, Release::at_open, "closed late", Late::close}, {false, Release::at_open, "closed late deferred", Late::deferred},
+	{false, Release::at_open, "closed, mate closed late", Late::mate}};
 // A crash's draws: four seeds tearing at sectors; in plain mode four more, the crash that keeps
 // nothing unflushed, and the one that keeps everything written.
 std::size_t draws(bool plain) { return plain ? 10 : 4; }
@@ -408,16 +424,18 @@ std::string mode_of(bool plain) { return plain ? "plain, " : "full, "; }
 // A2. A power cut after each mutation of delete_group, under several crash draws, then a reopen:
 // group a, closed or released, is whole or gone, never part or lost, and b and c keep every
 // record. Both outcomes occur for each kind. In plain mode the syncs only reach the drive's
-// cache, so only the delete's ordering points keep a shard's rename behind its bytes.
+// cache, so only the delete's first flush and its ordering points keep a shard's rename behind
+// its bytes. A late close's cut before the delete's first mutation is the close's own: plain mode
+// promises no unordered commit (docs/mechanisms/host-delete.md, "Ordering").
 void crash_in(bool plain) {
 	for (const auto& kind : kinds) {
-		Base setup; populate(setup, kind.released, plain);
+		Base setup; populate(setup, kind.released, plain, kind.late);
 		const auto total = deleting(setup, kind.how);
 		const auto name = mode_of(plain) + kind.name;
 		check(total > 0, "the delete writes: " + name);
 		std::size_t whole = 0, gone = 0;
 		std::string failing;
-		for (std::uint64_t cut = 0; cut <= total; ++cut) {
+		for (std::uint64_t cut = kind.late == Late::none ? 0 : 1; cut <= total; ++cut) {
 			const auto before = failures.load();
 			for (std::size_t draw = 0; draw < draws(plain); ++draw) {
 				auto disk = setup.disk.snapshot();
@@ -429,7 +447,8 @@ void crash_in(bool plain) {
 					try { node.host->delete_group(setup.a); } catch (const std::exception&) {}
 				}
 				crash_with(disk, cut * 7919 + draw, draw);
-				(verify(disk, setup, at) ? gone : whole) += 1;
+				try { (verify(disk, setup, at) ? gone : whole) += 1; }
+				catch (const std::exception& error) { check(false, std::string("the reopen threw ") + error.what() + ": " + at); }
 			}
 			if (failures != before) { failing += " " + std::to_string(cut); }
 		}
@@ -444,7 +463,7 @@ void crash_plain() { crash_in(true); }
 // power cut after each mutation of the open that finishes it, then a reopen: the group is gone.
 void crash_finish_in(bool plain) {
 	for (const auto& kind : kinds) {
-		Base setup; populate(setup, kind.released, plain);
+		Base setup; populate(setup, kind.released, plain, kind.late);
 		const auto total = deleting(setup, kind.how);
 		const auto name = mode_of(plain) + kind.name;
 		std::size_t unfinished = 0;
@@ -476,7 +495,8 @@ void crash_finish_in(bool plain) {
 					disk.power_off_after(at);
 					try { Node node(disk); } catch (const std::exception&) {}
 					crash_with(disk, at * 31 + cut, seed);
-					check(verify(disk, setup, where), "a recorded delete stays deleted: " + where);
+					try { check(verify(disk, setup, where), "a recorded delete stays deleted: " + where); }
+					catch (const std::exception& error) { check(false, std::string("the reopen threw ") + error.what() + ": " + where); }
 				}
 			}
 		}
@@ -485,6 +505,93 @@ void crash_finish_in(bool plain) {
 }
 void crash_finish() { crash_finish_in(false); }
 void crash_finish_plain() { crash_finish_in(true); }
+
+// The slot's shard files, pending ones included.
+std::vector<std::string> slot_files(fl::filesystem& disk, std::uint32_t slot) {
+	std::vector<std::string> names;
+	for (const auto& name : disk.list("host")) { if (name.starts_with(hd::shard_name({slot, 1}).substr(0, 11))) { names.push_back(name); } }
+	return names;
+}
+// A2. The delete's first commit splits its shard: closed slot mates bring the root near a leaf
+// and groups created just before the delete join its commit. A power cut after each mutation in
+// plain mode: a, closed with artifacts or released without, is whole or gone, and every closed
+// mate stays closed (a cut never keeps the split node's removal without both children).
+void crash_split_plain() {
+	const auto ids = slot_mates(1, 200);
+	constexpr std::size_t created = 150;  // ids[created...] are created right before the delete
+	for (const bool artifacts : {true, false}) {
+		const auto name = std::string(artifacts ? "closed" : "released");
+		fl::filesystem base;
+		base.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+		{
+			Node node(base);
+			if (artifacts) { node[ids[0]].checkpoint("a-state"); node[ids[0]].close(); }
+			else { node[ids[0]].append("a-1"); node[ids[0]].append("a-2"); }
+		}
+		const State whole = artifacts ? State{"a-state", {}} : State{"", {"a-1", "a-2"}};
+		auto run = [&](fl::filesystem& disk, std::size_t creates, std::optional<std::uint64_t> cut) {
+			Node node(disk);
+			for (std::size_t i = 0; i < creates; ++i) { node.host->create_group(ids[created + i]); }
+			if (cut) { disk.power_off_after(*cut); }
+			try { node.host->delete_group(ids[0]); } catch (const std::exception&) {}
+		};
+		// The fewest closed mates, then creates, whose delete splits the root.
+		const auto slot = hd::slot(ids[0]);
+		std::size_t mates = 0, creates = 0;
+		for (bool split = false; !split && mates + 1 < created;) {
+			{ Node node(base); node[ids[++mates]].checkpoint("m"); node[ids[mates]].close(); }
+			fl::io(base).flush_device();
+			if (slot_files(base, slot).size() != 1) { break; }
+			for (creates = 0; creates <= 12 && !split; ++creates) {
+				auto disk = base.snapshot();
+				run(disk, creates, std::nullopt);
+				split = slot_files(disk, slot).size() > 1;
+			}
+			if (split) { --creates; }
+		}
+		std::uint64_t total = 0;
+		{
+			auto disk = base.snapshot();
+			Node node(disk);
+			for (std::size_t i = 0; i < creates; ++i) { node.host->create_group(ids[created + i]); }
+			const auto start = disk.mutations();
+			node.host->delete_group(ids[0]);
+			total = disk.mutations() - start;
+			check(slot_files(disk, slot).size() > 1, "the delete's commit splits the shard: " + name);
+		}
+		std::size_t whole_count = 0, gone = 0;
+		std::string failing;
+		for (std::uint64_t cut = 0; cut <= total; ++cut) {
+			const auto before = failures.load();
+			for (std::size_t draw = 0; draw < draws(true); ++draw) {
+				auto disk = base.snapshot();
+				run(disk, creates, cut);
+				crash_with(disk, cut * 7919 + draw, draw);
+				const auto at = name + ", " + std::to_string(mates) + " mates, " + std::to_string(creates) + " created, cut " + std::to_string(cut) + " of " + std::to_string(total) + ", draw " + std::to_string(draw);
+				try {
+					Node node(disk);
+					const auto status = node.status(ids[0]);
+					if (status == (artifacts ? j::GroupStatus::closed : j::GroupStatus::stored)) {
+						++whole_count;
+						check(node.recover(ids[0]) == whole, "a whole group recovers: " + at);
+					} else if (status == j::GroupStatus::none) {
+						++gone;
+						const auto entry = node.host->entry(ids[0]);
+						check(entry && entry->state == j::GroupState::deleted, "a gone group's entry is deleted: " + at);
+					} else {
+						check(false, "a is whole or gone, not status " + std::to_string(static_cast<int>(status)) + ": " + at);
+					}
+					for (std::size_t i = 1; i <= mates; ++i) {
+						if (node.status(ids[i]) != j::GroupStatus::closed) { check(false, "closed mate " + std::to_string(i) + " stays closed: " + at); break; }
+					}
+				} catch (const std::exception& error) { check(false, std::string("the reopen threw ") + error.what() + ": " + at); }
+			}
+			if (failures != before) { failing += " " + std::to_string(cut); }
+		}
+		check(whole_count > 0 && gone > 0, "cuts leave the whole group and none of it: " + name);
+		std::cout << "crash_split_plain " << name << ": " << mates << " mates, " << creates << " created, " << total << " mutations, " << whole_count << " whole, " << gone << " gone; failing cuts:" << (failing.empty() ? " none" : failing) << '\n';
+	}
+}
 
 // A3. A delete's first commit fails at the directory sync after its rename, so the shard file may
 // say deleted while memory holds the group as it was: the group is in doubt, a hold and a second
@@ -677,7 +784,7 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases{
 		{"reopen_empty", reopen_empty}, {"stays_deleted", [] { stays_deleted(false); stays_deleted(true); }}, {"crash", crash}, {"crash_finish", crash_finish},
-		{"crash_plain", crash_plain}, {"crash_finish_plain", crash_finish_plain}, {"refused", refused}, {"loop_thread", loop_thread}};
+		{"crash_plain", crash_plain}, {"crash_finish_plain", crash_finish_plain}, {"crash_split_plain", crash_split_plain}, {"refused", refused}, {"loop_thread", loop_thread}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

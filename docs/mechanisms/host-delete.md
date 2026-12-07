@@ -53,7 +53,7 @@ may be durable past `sequence`, and only the next open reads which are. The dele
 (`TurnDriver::retired` is `F + 1`, the open record a writer may hold).
 
 What an open finds after a power cut at each disk step of the delete, in either flush mode (the
-delete's commits are ordered; "Ordering" below):
+delete flushes the device first and orders its commits; "Ordering" below):
 
 | Cut | The shard holds | The open finds |
 |---|---|---|
@@ -96,12 +96,12 @@ On the group's loop, synchronously:
    in doubt; `std::system_error` with `EIO` while it is in doubt or its loop's driver has failed;
    `std::system_error` with `EWOULDBLOCK` (the code `hold()` gives a busy group) while a hold of
    it is live or records of it are staged or in flight. Nothing is written.
-2. Commit the entry `deleted` with the floor `F` (`update`): the shard is written to `.pending`,
-   synced as an ordering point, renamed, and the directory synced as another when artifacts
-   follow (`Order::around`), else plainly. This is the delete's point of no return. The loop's
-   log then forgets the group.
+2. Flush the device, then commit the entry `deleted` with the floor `F` (`update`,
+   `Order::ordered`): the shard is written to `.pending`, synced as an ordering point, renamed,
+   and the directory synced as another. This is the delete's point of no return. The loop's log
+   then forgets the group.
 3. Remove the artifacts in `[mark, high)` and sync the directory.
-4. Commit the entry with `mark = high` (`Order::before`), so later opens probe no serial of it.
+4. Commit the entry with `mark = high` (`Order::ordered`), so later opens probe no serial of it.
 
 A power cut before step 2's rename is durable leaves the whole group: a closed one's record, a
 released one's records in the log, the artifacts, the floor. After it, the group is gone, and every open finishes a recorded delete:
@@ -122,30 +122,40 @@ create removes what is left.
 
 A plain sync on macOS only pushes bytes and names into the drive's cache
 ([sync-mode](sync-mode.md)), so without an ordering point a power cut may keep any of them and
-drop any other. Three orders matter to the delete, and each commit it makes holds them with
-`IO::order_files_and_directory`, an ordering point, in place of a sync (`Host::Order`):
+drop any other. Four orders matter to the delete. It holds the first with one device flush
+(`IO::flush_device`) before it writes anything, and the others by making each of its commits'
+syncs an ordering point (`IO::order_files_and_directory`, `Host::Order::ordered`):
 
 | Order | Broken, a cut keeps | Held by |
 |---|---|---|
-| a shard's bytes before its rename | the rename over torn bytes: the shard is damaged and every group of its slot reads `lost` | `before`: the `.pending` files' sync is an ordering point, in steps 2 and 4 and in the open's commit finishing a recorded delete (`mark_lost`) |
-| step 2's rename before step 3's removals | the group's old entry with its artifacts gone: a closed one recovers a checkpoint whose files are missing | `around`: step 2's directory sync is an ordering point; step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
-| step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's `before`, a device-wide barrier, orders the removals too |
+| an earlier unflushed commit of the slot (a close, unflushed as strata's re-found leaves it) before the delete's rename | that commit's rename over its torn bytes: the shard is damaged and every group of its slot reads `lost` | the flush, the delete's first mutation |
+| a shard's bytes before its rename | the delete's rename over torn bytes, with the same loss | the `.pending` files' sync is an ordering point, in steps 2 and 4 and in the open's commit finishing a recorded delete (`mark_lost`) |
+| step 2's rename before step 3's removals, and a split's children before the split node's removal | the old entry with its artifacts gone (a closed group recovers a checkpoint whose files are missing), or one child of a split without the other (its groups read `lost`) | the directory sync after the renames is an ordering point; step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
+| step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's ordering point, device-wide, orders the removals too |
 
-The open needs no other order: what it reads after a cut is what the disk kept. Each ordering
-point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on macOS full
-(where every sync already flushes, so a commit costs what it did), and `fsync` of the files and
-the directory on Linux and FreeBSD (one directory `fsync` more than before per commit).
+After a power cut the open reads what the disk kept, and its finishing commit orders its own
+removals and rename as step 4 does. After a process kill it does not: step 2's rename may still
+be only in the drive's cache, and a power cut during the finishing open may keep its artifact
+removals without that rename, a whole group whose checkpoint names missing files. That kill
+followed by a power cut fails in full mode too, before this order (job 261207-041454-4cd435),
+and is open.
 
-Only the delete's commits are ordered, not every table commit. An ordering point orders
-everything the host wrote before it, the group's last checkpoint record in the log included: once
-a later rename survives a cut, so does that record. Xapiand's strata re-found closes the old group
-while its index's commit at that checkpoint waits, unflushed, for the marker's device flush; with
-the close's commit ordered, every cut that keeps the close keeps its checkpoint ahead of the index,
+Each ordering point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on
+macOS full (where every sync already flushes), and `fsync` of the files and the directory on
+Linux and FreeBSD; an ordered commit syncs the directory once more than a plain one on every
+platform. The flush is `F_FULLFSYNC` on macOS in either mode and `syncfs` on Linux.
+
+Only the delete's commits are ordered, and only the delete flushes, not every table commit. An
+ordering point or a flush makes everything the host wrote before it durable first, the group's
+last checkpoint record in the log included. Xapiand's strata re-found closes the old group while
+its index's commit at that checkpoint waits, unflushed, for the marker's device flush; with the
+close's commit ordered, every cut that keeps the close keeps its checkpoint ahead of the index,
 and strata's restart refuses "the index is older than the journal" (strata's two-disk sweep, jobs
 261202-093432-a9da74 and 261202-094932-1b6497, which ordered or flushed every commit). The delete
-runs after the marker's flush, so its ordering points never move the journal ahead of the index.
-A torn close, or any other unordered commit, still loses its slot under a plain-mode cut: plain
-mode promises no table commit but the found's and the delete's.
+runs after the marker's flush, so its flush and ordering points never move the journal ahead of
+the index. A cut before the delete's first mutation is not the delete's: there an unflushed
+close, or any other unordered commit, still loses its slot, since plain mode promises no table
+commit but the found's and the delete's.
 
 ## Threads and holds
 
@@ -178,17 +188,26 @@ group's open entry and its log positions leave memory with the delete.
   it.
 - `crash`: for a closed group and a released one each way, a power cut after every mutation of
   the delete, under four crash draws each, leaves the whole group or none of it, and both occur;
-  a group gone is created again with only its own records, and its slot mates stay intact.
+  a group gone is created again with only its own records, and its slot mates stay intact. Three
+  more kinds leave a table commit of the slot unflushed right before the delete, as strata's
+  re-found does: the group's own close, its deferred close by `commit_closes`, and a slot mate's
+  close; a cut that loses the close leaves it whole as it was before (`stored`).
 - `crash_finish`: for each of those kinds, from every cut that leaves a recorded delete with
   artifacts on disk, a power cut after every mutation of the open that finishes it leaves the
   group gone.
 - `crash_plain` and `crash_finish_plain`: the same sweeps in plain flush mode, the base flushed
   first, with ten crash draws per cut (eight seeds, the crash that keeps nothing unflushed, the
-  one that keeps everything written). Every cut is whole or gone by value; each kind's 19 cuts
-  give 137 whole and 63 gone. Without the ordering points (the parent commit) both fail.
-- `store_found_test delete_tear` and `power`: the delete then a found of the same id (strata's
-  re-found, its journal half), every cut in plain mode, on two devices and one: no cut tears the
-  delete's shard.
+  one that keeps everything written). Every cut is whole or gone by value; each kind's 21 cuts
+  give 148 whole and 62 gone (138 and 62 from cut 1 for the kinds with a late close: cut 0 is the
+  close's own). Without the first flush the late closes read `lost`; without the ordering points
+  every kind does.
+- `crash_split_plain`: closed slot mates bring the root shard near a leaf and twelve groups
+  created just before the delete join its first commit, which splits the shard; every cut in
+  plain mode, ten draws, leaves the group (closed with artifacts, 25 cuts: 198 whole, 52 gone;
+  released without, 15 cuts: 140 whole, 10 gone) whole or gone and every closed mate closed.
+- `store_found_test delete_tear`, `power` and `power_one`: the delete then a found of the same
+  id (strata's re-found, its journal half), every cut in both modes, on two devices and one: no
+  cut tears the delete's shard.
 - `refused`: a held open group, a released one with a record staged and then in flight, an
   unknown one, a deleted one, and a closed one with a live hold are refused with their errors
   and change nothing on disk; the record in flight at the refusal stays the group's. A first

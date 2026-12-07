@@ -135,20 +135,19 @@ the found, the old id distinct from the founded one or equal to it. `power` puts
 device of its own, which nothing else flushes (strata's two devices); `power_one` shares the
 device with strata's index, so the run is strata's whole re-found: the marker written and the
 device flushed, the delete and the found, then the device flushed and the marker removed. Each
-cuts every mutation in each flush mode and ends each cut 18 ways. The table lists distinct ids;
-equal ids give the same mutations and whole counts, and absent counts lower by the torn ones,
-which there are the founded id's own (663, 706, 762 and 807 in plain mode):
+cuts every mutation in each flush mode and ends each cut 18 ways. Equal ids give the same counts
+as distinct ones:
 
 | Devices | Mode | Neighbor | Mutations | Outcomes | Absent | Whole | Torn by the delete |
 |---|---|---|---|---|---|---|---|
-| two | full | no | 43 | 792 | 710 | 82 | 0 |
-| two | full | yes | 45 | 828 | 749 | 79 | 0 |
-| two | plain | no | 43 | 792 | 720 | 72 | 57 |
-| two | plain | yes | 45 | 828 | 763 | 65 | 57 |
-| one | full | no | 52 | 954 | 817 | 137 | 0 |
-| one | full | yes | 54 | 990 | 857 | 133 | 0 |
-| one | plain | no | 52 | 954 | 824 | 130 | 62 |
-| one | plain | yes | 54 | 990 | 869 | 121 | 62 |
+| two | full | no | 46 | 846 | 770 | 76 | 0 |
+| two | full | yes | 48 | 882 | 797 | 85 | 0 |
+| two | plain | no | 46 | 846 | 778 | 68 | 0 |
+| two | plain | yes | 48 | 882 | 804 | 78 | 0 |
+| one | full | no | 55 | 1,008 | 876 | 132 | 0 |
+| one | full | yes | 57 | 1,044 | 908 | 136 | 0 |
+| one | plain | no | 55 | 1,008 | 889 | 119 | 0 |
+| one | plain | yes | 57 | 1,044 | 916 | 128 | 0 |
 
 In plain mode without the flushes (the parent commit), 412 checks of the founded group failed
 between cuts 5 and 39 of 39: the founded id reopened
@@ -159,15 +158,12 @@ after it returned). With them every outcome is absent or whole by value, and the
 whole. On one device the marker's flush and the final one do not stand in for the found's: they
 settle what precedes the delete and what the found left, not the order of the found's own steps.
 
-The last column is the delete's own plain-mode outcome, not the found's: a cut between
-`delete_group`'s table commit and the found's first device flush may keep that shard's rename
-over torn bytes, which loses every group of its slot (the old id reads `lost`, its entry
-incarnation 0). The cases admit it only before the found's first flush, which settles it, and
-only in plain mode. With equal ids the torn id is the one the found takes, so the re-found leaves
-the host without it under strata's marker: `store_found_test delete_tear` runs the equal ids in
-plain mode without admitting the tear and fails at cuts 5-19 of 43 (two devices) and 11-25 of
-52 (one device), 119 checks. ctest expects it to fail until `Host::delete_group`'s commit orders
-its shard (journal-delete-power-atomic).
+The last column is the delete's own plain-mode outcome, not the found's: a cut that keeps a
+shard's rename over torn bytes loses every group of its slot (the old id reads `lost`, its entry
+incarnation 0). `Host::delete_group` flushes the device first and orders its commits
+([host-delete](host-delete.md#ordering)), so no cut tears it, and the cases admit no torn
+outcome in either mode. `store_found_test delete_tear` runs the equal ids in plain mode alone,
+where a torn id would be the one the found takes.
 
 ## Release: what the Host keeps for a released group
 

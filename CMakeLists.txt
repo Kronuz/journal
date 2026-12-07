@@ -64,8 +64,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME journal_store_found_${c} COMMAND journal_store_found_test ${c})
 		set_tests_properties(journal_store_found_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
-	# crash_plain and crash_finish_plain cut the delete in plain flush mode.
-	foreach(c reopen_empty stays_deleted crash crash_finish crash_plain crash_finish_plain refused loop_thread)
+	# crash_plain, crash_finish_plain and crash_split_plain cut the delete in plain flush mode.
+	foreach(c reopen_empty stays_deleted crash crash_finish crash_plain crash_finish_plain crash_split_plain refused loop_thread)
 		add_test(NAME journal_host_delete_${c} COMMAND journal_host_delete_test ${c})
 		set_tests_properties(journal_host_delete_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
