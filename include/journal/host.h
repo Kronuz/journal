@@ -347,8 +347,8 @@ public:
 	// Deletes a closed or released group (open, no Store holding it) so its next create_group
 	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
 	// forgets it, then its artifacts go. A power cut keeps all of it or none, in every flush mode:
-	// its commits are ordered (Order); an open finishes a recorded delete. Refusals and crash
-	// steps: docs/mechanisms/host-delete.md. On the group's loop.
+	// it first flushes the device, then orders its commits (Order); an open finishes a recorded
+	// delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
 	void delete_group(std::uint64_t group) {
 		const auto found = entry(group);
 		auto& turns = driver_of(group);
@@ -357,7 +357,6 @@ public:
 		// A failed turn's records may be durable past sequence(): only the next open reads them.
 		if (found->in_doubt || turns.failed()) { throw std::system_error(EIO, std::generic_category(), "the group is in doubt or its loop failed: it is deleted once the host reopens"); }
 		if (holding(group) || turns.staged(group)) { throw std::system_error(EWOULDBLOCK, std::generic_category(), "a Store holds the group or its records are unsettled"); }
-		closes_[loop(group)].erase(group);  // the delete supersedes a staged close
 		load(group);
 		auto& shard = shards_[host_detail::slot(group)];
 		auto deleted = shard.at(group);
@@ -365,6 +364,7 @@ public:
 		deleted.state = GroupState::deleted; deleted.manifest = {}; deleted.bound = 0;
 		// First, so no cut of the delete keeps an earlier unflushed commit of its slot torn.
 		io_->flush_device();
+		closes_[loop(group)].erase(group);  // the delete supersedes a staged close; a failed flush keeps it
 		// The rename may be in the namespace: nothing holds the group until the host reopens.
 		try { update(group, [&](GroupEntry& entry) { entry = deleted; }, Order::ordered); }
 		catch (...) { shard.at(group).in_doubt = true; throw; }

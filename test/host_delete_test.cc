@@ -352,9 +352,8 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 	{
 		Node node(disk);
 		const auto status = node.status(base.a);
-		// A late close a cut lost leaves a stored, as it was before the close.
-		const bool late_close = base.late == Late::close || base.late == Late::deferred;
-		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed) || (late_close && status == j::GroupStatus::stored)) {
+		// A late close is durable from the delete's first mutation (its flush): no cut loses it.
+		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed)) {
 			check(node.files(base.a) == base.artifacts, "a whole group keeps every artifact: " + at);
 			State state;
 			try { state = node.recover(base.a); } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
@@ -370,7 +369,7 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 		}
 		check(node.recover(base.b) == State{"b-state", {"b-1", "b-2"}}, "b keeps every acknowledged record: " + at);
 		const auto c_status = node.status(base.c);
-		check((c_status == j::GroupStatus::closed || (base.late == Late::mate && c_status == j::GroupStatus::stored)) && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
+		check(c_status == j::GroupStatus::closed && node.recover(base.c) == State{"c-state", {}}, "c stays closed with its checkpoint: " + at);
 		if (gone) { node[base.a].append("again"); }
 	}
 	if (gone) {
@@ -684,6 +683,48 @@ void failed_turn() {
 	check(got == State{"", {"fresh"}}, "the group created again recovers only its own records: " + show(got));
 }
 
+// A3. The delete's first flush fails: it throws EIO and changes nothing. A closed group stays
+// closed and a retry deletes it; a released group's deferred close stays staged, commit_closes
+// closes it, and a reopen recovers it closed with its checkpoint.
+void failed_flush(bool released) {
+	fl::filesystem disk;
+	const std::uint64_t a = 1;
+	const std::string at = released ? " (released, close deferred)" : " (closed)";
+	{
+		Node node(disk);
+		node[a].checkpoint("a-old"); node[a].append("a-1"); node[a].checkpoint("a-state");
+		if (released) { node[a].open().close({}, j::Close::deferred); node[a].store.reset(); }
+		else { node[a].close(); }
+		check(node.host->staged_close(a) == released, "the close is staged only when deferred" + at);
+		const auto files = node.files(a);
+		const auto before = disk.mutations();
+		disk.add_fault(fl::fault{fl::op::flush_device, 1, EIO, false});
+		bool eio = false;
+		try { node.host->delete_group(a); } catch (const std::system_error& error) { eio = error.code() == std::error_code(EIO, std::generic_category()); }
+		disk.clear_faults();
+		check(eio, "the failed flush throws EIO" + at);
+		const auto entry = node.host->entry(a);
+		check(entry && !entry->in_doubt && entry->state != j::GroupState::deleted && node.files(a) == files && disk.mutations() == before + 1,
+			"the failed flush changes nothing: the entry is not in doubt, the artifacts stay, nothing else is written" + at);
+		if (released) {
+			check(node.host->staged_close(a), "the deferred close stays staged" + at);
+			check(node.host->commit_closes() == 1 && node.status(a) == j::GroupStatus::closed, "commit_closes closes it" + at);
+		} else {
+			check(node.status(a) == j::GroupStatus::closed, "the group stays closed" + at);
+			node.host->delete_group(a);
+			check(node.status(a) == j::GroupStatus::none && node.files(a).empty(), "a retry deletes it" + at);
+		}
+	}
+	Node node(disk);
+	if (released) {
+		const auto status = node.status(a);
+		const auto got = node.recover(a);
+		check(status == j::GroupStatus::closed && got == State{"a-state", {}}, "a reopen recovers it closed with its checkpoint: status " + std::to_string(static_cast<int>(status)) + ", " + show(got) + at);
+	} else {
+		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "a reopen reads it deleted" + at);
+	}
+}
+
 // A3. Deleting a group a Store holds (open, or closed under a pin) or a released one with a record
 // staged or in flight is refused with EWOULDBLOCK, one the host does not hold or a deleted one
 // with logic_error, and each changes nothing. The record staged at the refusals stays the released
@@ -726,6 +767,7 @@ void refused() {
 	node.host->delete_group(b);
 	refuses(b, logic, "a deleted group");
 	check(node.recover(a) == State{"a-state", {"a-1", "a-2"}}, "the released group keeps its records, the one in flight at the refusal included");
+	failed_flush(false); failed_flush(true);
 	failed_commit(false); failed_commit(true);
 	failed_turn();
 }

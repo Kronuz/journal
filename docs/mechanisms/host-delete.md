@@ -96,7 +96,8 @@ On the group's loop, synchronously:
    in doubt; `std::system_error` with `EIO` while it is in doubt or its loop's driver has failed;
    `std::system_error` with `EWOULDBLOCK` (the code `hold()` gives a busy group) while a hold of
    it is live or records of it are staged or in flight. Nothing is written.
-2. Flush the device, then commit the entry `deleted` with the floor `F` (`update`,
+2. Flush the device (a failure throws `EIO` and changes nothing: a staged close stays staged),
+   withdraw the group's staged close, then commit the entry `deleted` with the floor `F` (`update`,
    `Order::ordered`): the shard is written to `.pending`, synced as an ordering point, renamed,
    and the directory synced as another. This is the delete's point of no return. The loop's log
    then forgets the group.
@@ -211,7 +212,8 @@ of the whole filesystem ([sync-mode](sync-mode.md)).
   a group gone is created again with only its own records, and its slot mates stay intact. Three
   more kinds leave a table commit of the slot unflushed right before the delete, as strata's
   re-found does: the group's own close, its deferred close by `commit_closes`, and a slot mate's
-  close; a cut that loses the close leaves it whole as it was before (`stored`).
+  close; they sweep from cut 1, after the flush made the close durable, and every cut keeps it
+  closed.
 - `crash_finish`: for each of those kinds, from every cut that leaves a recorded delete with
   artifacts on disk, a power cut after every mutation of the open that finishes it leaves the
   group gone.
@@ -234,7 +236,9 @@ of the whole filesystem ([sync-mode](sync-mode.md)).
   commit failing at its directory sync leaves a closed or released group in doubt (`hold()` and
   a second delete fail with `EIO`), and a clean restart finds it whole or gone, never lost. A
   released group on a failed driver is refused with `EIO`; the reopened host keeps it, deletes it,
-  and creates it again empty.
+  and creates it again empty. A failed first flush throws `EIO` and changes nothing: a closed
+  group stays closed and a retry deletes it; a released group's deferred close stays staged, and
+  `commit_closes` closes it.
 - `loop_thread`: two loops' threads each create, write, close or release, and at once delete
   their group, three times, with no handoff and the range table's owner check on; a delete from
   a thread that does not own the loop aborts on that check.
