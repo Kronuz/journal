@@ -48,6 +48,34 @@ template <class F> bool throws(F function) {
 	}
 }
 using Clock = std::chrono::steady_clock;
+// macOS runs every primitive on the queue's worker, so its stats count none as native (completion's
+// docs/mechanisms/completion-wake.md). There a check's "native" is the file primitives (Read, Write,
+// Sync, SyncData) the kernel runs as AIO on FreeBSD, and "fallback" everything else; elsewhere the
+// queue's own counts.
+#ifdef __APPLE__
+constexpr bool kernel_file_io = false;
+#else
+constexpr bool kernel_file_io = true;
+#endif
+std::uint64_t issued(const CompletionStats &stats, PrimitiveKind kind) {
+	const auto index = static_cast<std::size_t>(kind), legacy = stats.native_by_primitive.size();
+	return index < legacy ? stats.native_by_primitive[index] + stats.fallback_by_primitive[index]
+						  : stats.native_extensions[index - legacy] + stats.fallback_extensions[index - legacy];
+}
+std::uint64_t file_primitives(const CompletionStats &stats) {
+	return issued(stats, PrimitiveKind::Read) + issued(stats, PrimitiveKind::Write) + issued(stats, PrimitiveKind::Sync) + issued(stats, PrimitiveKind::SyncData);
+}
+// The native and fallback counts the checks read. On macOS a primitive still on the worker counts
+// against the file primitives (the queue holds one at a time).
+struct Counts {
+	std::uint64_t native_submitted, native_completed, fallback_submitted, fallback_completed;
+};
+Counts counts(const CompletionStats &stats) {
+	if (kernel_file_io) { return {stats.native_submitted, stats.native_completed, stats.fallback_submitted, stats.fallback_completed}; }
+	check(stats.native_submitted == 0, "macOS runs every primitive on the queue's worker");
+	const auto files = file_primitives(stats), pending = stats.fallback_submitted - stats.fallback_completed;
+	return {files, files - pending, stats.fallback_submitted - files, stats.fallback_completed - files + pending};
+}
 OwnedCompletion await_step(NativeCompletionQueue &queue) {
 	auto deadline = Clock::now() + std::chrono::seconds(5);
 	while (Clock::now() < deadline) {
@@ -85,7 +113,7 @@ void actual_reclamation(const std::filesystem::path& parent) {
 		}
 		check(job->result().removed == 1 && job->result().logical_bytes == 74 && !std::filesystem::exists(directory / artifact_name(artifact)), "native GC removes exact sealed orphan after directory barrier");
 		if (store) { check(store->accounting()->used.logical_bytes + 74 == before.logical_bytes && store->accounting()->used.entries + 1 == before.entries && !store->accounting()->tainted, "terminal GC credits exact bytes and entry once"); }
-		check(queue.stats().native_completed >= 1 && queue.stats().file_read_bytes == 56, "native GC reads only bounded ownership metadata");
+		check(counts(queue.stats()).native_completed >= 1 && queue.stats().file_read_bytes == 56, "native GC reads only bounded ownership metadata");
 		job.reset(); store.reset(); io.reset(); check(backend.expired(), "completed GC capability releases retired owner lock and backend");
 	}
 }
@@ -99,14 +127,14 @@ void actual_reads(const std::filesystem::path& parent) {
 	for (std::size_t offset = 0; offset < payload.size();) { auto count = std::min(std::size_t{65536}, payload.size() - offset); builder.append_chunk(std::string_view(payload).substr(offset, count)); offset += count; }
 	artifact.emplace(builder.finish()); }
 	NativeCompletionQueue queue; auto opening = *journal->begin_artifact_open(*artifact); drive(queue, opening);
-	std::optional<ArtifactVerifier> verifier(opening->take_verifier()); opening.reset(); auto metadata = queue.stats(); std::string candidate;
-	check(metadata.native_completed >= 2 && metadata.file_read_bytes == 8 + detail::artifact_header_size && metadata.fallback_completed == 2, "actual metadata opening uses native bounded header reads and reserved open/size fallback");
+	std::optional<ArtifactVerifier> verifier(opening->take_verifier()); opening.reset(); auto metadata_stats = queue.stats(); auto metadata = counts(metadata_stats); std::string candidate;
+	check(metadata.native_completed >= 2 && metadata_stats.file_read_bytes == 8 + detail::artifact_header_size && metadata.fallback_completed == 2, "actual metadata opening uses native bounded header reads and reserved open/size fallback");
 	while (verifier->offset() < payload.size()) {
 		auto operation = verifier->begin_read_next(65536); auto offset = verifier->offset(); drive(queue, operation);
 		check(verifier->offset() == offset, "native read reaping cannot skip explicit checksum settlement");
 		auto bytes = operation->result(); candidate.append(bytes.data(), bytes.size()); verifier->finish_read_next(operation);
 	}
-	auto stats = queue.stats(); check(stats.native_completed - metadata.native_completed >= 3 && stats.native_completed == stats.native_submitted && stats.file_read_bytes - metadata.file_read_bytes == payload.size() && stats.fallback_submitted == metadata.fallback_submitted, "actual payload verification uses exact reaped native read bytes without fallback");
+	auto raw = queue.stats(); auto stats = counts(raw); check(stats.native_completed - metadata.native_completed >= 3 && stats.native_completed == stats.native_submitted && raw.file_read_bytes - metadata_stats.file_read_bytes == payload.size() && stats.fallback_submitted == metadata.fallback_submitted, "actual payload verification uses exact reaped native read bytes without fallback");
 	check(candidate == payload, "native verification returns exact multi-chunk payload");
 	std::optional<ArtifactReader> reader(std::move(*verifier).finish()); verifier.reset(); artifact.reset();
 	auto operation = reader->begin_read_at(0, 65536); queue.submit(operation); reader.reset(); journal.reset(); io.reset();
@@ -143,12 +171,12 @@ void actual_backend(const std::filesystem::path &directory) {
 		++steps;
 	}
 	check(journal.finish_append(operation).sequence == 1, "terminal barrier permits acknowledged frontier");
-	auto stats = queue.stats();
+	auto raw = queue.stats(); auto stats = counts(raw);
 	check(stats.native_submitted >= 5 && stats.native_completed == stats.native_submitted,
 		  "actual journal and manifest writes use reaped native IO");
 	check(stats.fallback_completed == stats.fallback_submitted && stats.fallback_submitted >= 1,
 		  "validated composite operations use the bounded fallback slot");
-	check(stats.file_write_bytes == 150000 + 24 + 56, "backend reports exact completed file write bytes");
+	check(raw.file_write_bytes == 150000 + 24 + 56, "backend reports exact completed file write bytes");
 	check(!queue.busy() && !queue.poll(), "drained queue has no retained result");
 	std::cout << "native=" << stats.native_completed << " fallback=" << stats.fallback_completed
 			  << " steps=" << steps << '\n';
@@ -210,7 +238,7 @@ void actual_artifacts(const std::filesystem::path& parent) {
 		auto prepared = seal->prepared_result(); descriptor = prepared.descriptor();
 		check(descriptor.length == 60000 && descriptor.checksum == crc32c(std::string(60000, 'z')), "native artifact preserves exact payload checksum and descriptor");
 		journal.publish_checkpoint(prepared, {}, 0);
-		auto stats = queue.stats(); check(stats.native_completed >= 3 && stats.fallback_completed >= 1, "artifact creation/payload/seal use native writes and explicit flush/namespace fallback");
+		auto stats = counts(queue.stats()); check(stats.native_completed >= 3 && stats.fallback_completed >= 1, "artifact creation/payload/seal use native writes and explicit flush/namespace fallback");
 	}
 	{
 		PosixIO io(directory, PosixIOOptions{FlushMode::full}); Journal journal(io, 1024); bool restored = false;
