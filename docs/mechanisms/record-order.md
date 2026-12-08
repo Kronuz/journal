@@ -16,7 +16,8 @@ ordering point (`IO::order_files_and_directory`, `F_BARRIERFSYNC`) or a device f
 between them. In full mode each sync reaches the medium before the next call, so only state the
 process never synced, which a process kill leaves in the cache, can be reordered.
 
-Three orders keep every record's files whole under it:
+Three orders keep every record's files whole under it, and a fourth step makes an acknowledged
+one durable:
 
 1. **Files before the record.** An ordering point between the syncs of the files a record names
    and the record's write or rename.
@@ -24,8 +25,12 @@ Three orders keep every record's files whole under it:
    barrier and the removal of files an earlier record named (old artifacts, old segments, an old
    generation's logs, a split shard's node).
 3. **What an open read before what it changes.** After a process kill the open reads names and
-   bytes the dead process never made durable; it acts on them (removes what they supersede) only
-   after an ordering point.
+   bytes the dead process never made durable; it acts on them (removes what they supersede, or
+   writes a record naming them) only after an ordering point that covers them: an ordering point
+   orders only what was synced and the files it is given (`IO::order_files_and_directory`).
+4. **A directory sync before an acknowledgement.** An ordering point promises order, not
+   durability; an operation that returns durable (a close, a park, a layout) ends with
+   `sync_directory()`, which makes everything ordered before it durable.
 
 ## The records
 
@@ -61,12 +66,14 @@ mode and the cut that leaves the record naming a missing or torn file.
 | L4 | A closed group's record staged again by a recover (`recover_shared`, journal.h:645) | the artifacts T3's entry named | T3's commit | safe once T3 is |
 | L5 | A segment released, recycled or removed (`TurnLog::reclaim`, turn_log.h:393) | removes the records a later checkpoint or a table forget superseded | an ordering point between two releases (turn_log.h:398), none before the first | plain: the first release kept, the superseding checkpoint's turn dropped: the group recovers batches with no checkpoint, or nothing |
 | L6 | A shared group's artifacts reclaimed (`start_reclaim`, journal.h:541; `ReclaimMutation`) | removes the artifacts the previous checkpoint record named | none: the removals follow the new checkpoint's turn barrier | plain: the removals kept, the new checkpoint dropped: the old checkpoint names removed artifacts (strata's missing `artifact-…0003`) |
+| L7 | The turn log's open record (`TurnLog` constructor, turn_log.h:69), after a process kill | the last turn it keeps, which a killed process may have written and never synced: recovery keeps it because it reads back whole | none: the open record is synced in a fresh segment; nothing orders the old one | both modes: the open record kept, the turn dropped: recovery counts the named turn missing as damage and loses every group its block names (the durability review's R1; a kill inside a checkpoint's turn, then a cut in the open) |
+| L8 | A caller's checkpoint record, sealed (`TurnDriver::seal`) or staged with `stage`'s default order | the caller's files: strata's index checkpoint names its head at X, an edit synced with `sync_data` | none: `TurnOrder::none` | plain: the record kept, the file dropped or torn (the review's R2); strata then refuses the index and the batches the checkpoint superseded are gone |
 
 ### The owned journal (no host)
 
 | # | Record | Names | Today | Unsafe |
 |---|---|---|---|---|
-| O1 | A manifest, by create (journal.h:228), append (`AppendMutation`) or checkpoint (`CheckpointMutation`) | its bytes; the data file's batches, the generation file, the artifacts | `PublicationSteps`: `Sync` of the pending manifest, `Replace`, `DirectorySync` (mutation.h:56-66); the data, generation and artifact syncs before it | plain: the rename kept over the manifest's torn bytes, or over a batch's or the generation's unpushed bytes: the journal does not recover |
+| O1 | A manifest, by create (journal.h:228), append (`AppendMutation`) or checkpoint (`CheckpointMutation`) | its bytes; the data file's batches, the generation file, the artifacts; the create's, the lock | `PublicationSteps`: `Sync` of the pending manifest, `Replace`, `DirectorySync` (mutation.h:56-66); the data, generation and artifact syncs before it. The create reserves `manifest` empty and syncs the directory before it publishes | plain: the rename kept over the manifest's torn bytes, or over a batch's or the generation's unpushed bytes: the journal does not recover. Both modes: a create cut after its reservation keeps an empty `manifest`, or one without the lock: the directory neither recovers nor takes a create (the review's R5) |
 | O2 | Superseded files reclaimed (`start_reclaim`, `ReclaimMutation`) | removes the old generation and artifacts | none: the removals follow the manifest's `DirectorySync` | plain: the removals kept, the new manifest's rename dropped: the old manifest names removed files |
 | O3 | The open's seal of the manifest it read (`recover`, journal.h:332) | what a dead process renamed | `sync_directory` | safe once O2 is: nothing removes before O2's ordering point |
 
@@ -74,17 +81,35 @@ mode and the cut that leaves the record naming a missing or torn file.
 
 | Rows | Order | Fix |
 |---|---|---|
-| T3-T10 | 1, 2 | Every table commit is ordered: its `.pending` files' sync and its directory sync after the renames are ordering points. `Host::Order` goes; a found's commits still flush the device around the renames. |
-| T1, T2 | 1, 2 | The layout's `replace_file` orders its file and every earlier push ahead of its rename, and the directory sync after it is an ordering point, ahead of the old logs' removal. |
+| T3-T10 | 1, 2, 4 | Every table commit is ordered: its `.pending` files' sync and the directory after the renames are ordering points, then the directory is synced, so a returned close, `commit_closes` or park is durable. `Host::Order` goes; a found's commits still flush the device around the renames. |
+| T1, T2 | 1, 2, 4 | The layout's `replace_file` orders its file and every earlier push ahead of its rename, orders the directory after it, ahead of the old logs' removal, and syncs it. |
 | T13 | 3 | `Host::open` begins with an ordering point, before its first removal. |
-| L3 | 1 | A checkpoint publication's turn is ordered: the turn driver makes an ordering point before writing a turn that carries one. |
+| L3, L8 | 1 | A checkpoint record's turn is ordered, staged or sealed, whatever order it was staged with (`turn_order`): the turn driver makes an ordering point before writing it, so a caller's files synced before the record precede it on the turn log's device. |
 | L5 | 2 | `TurnLog::reclaim` makes an ordering point before every release, the first included. |
 | L6, O2 | 2 | `ReclaimMutation` makes an ordering point (`OrderFiles`) before its first removal. |
-| O1 | 1 | `PublicationSteps` orders the pending manifest (`OrderFiles`) in place of its `Sync`, so its bytes and every earlier push precede the rename. |
+| L7 | 3 | Before it writes its open record, the turn log orders the segment holding the newest epoch's last item it read: one turn is in flight at a time, so that segment holds the only bytes the dead process may not have synced. |
+| O1 | 1 | `PublicationSteps` orders the pending manifest (`OrderFiles`) in place of its `Sync`, so its bytes and every earlier push precede the rename. The create reserves nothing: the first manifest's rename is its commit point, after the data file and the lock are ordered. A directory without `manifest` holds no journal, and a create there takes an interrupted create's lock and data file over; one with it is never created over, damaged or not. |
 
 In full mode each ordering point is `F_FULLFSYNC` with a directory `fsync`, so the fixes add a
 directory `fsync` where they replace a sync and one device flush where they add a point; on Linux
-an `fsync` of the files and the directory.
+an `fsync` of the files and the directory. A table commit in full mode makes three device flushes
+(two ordering points and the directory sync) where it made two before: the IO contract does not
+promise that an ordering point is durable, though PosixIO's full mode makes it so.
+
+## The delete's ordering points, in order
+
+`Host::delete_group` (host.h) makes these calls, in this order; faultfs counts an ordering point
+as a `sync_directory` operation, and each file it orders as a `sync`.
+
+1. `flush_device()`: the slot's earlier commits durable.
+2. The deleted entry's commit (`update`): `order_files_and_directory` over the `.pending` shard
+   files (ordering point 1, one faultfs `sync` per file), the renames,
+   `order_files_and_directory({})` (ordering point 2), `sync_directory()`.
+3. Only when the entry names serials past its mark (`mark != high`): the artifacts' removals,
+   `sync_directory()` if one was removed, then the marks' commit (`update`), as step 2.
+
+A commit whose slot holds a stale split node or an orphan adds a `sync_directory()` before its
+`.pending` files (`remove_orphans`) and removes the split node after its last sync.
 
 ## Tests
 
@@ -92,8 +117,12 @@ an `fsync` of the files and the directory.
 Each case runs an operation on a disk whose device was flushed, cuts the power after each of its
 mutations under twelve crash draws (eight sector-tearing seeds; nothing unflushed kept;
 everything written kept; every name kept with unordered bytes old; durable names with every byte
-fresh), reopens, and checks by value that every group recovers a state it held, its every
-acknowledged record and the operation whole or absent, and reads every file its records name.
+fresh), reopens, and checks by value that every group recovers a state it held and reads every
+file its records name. The operation counts its steps that returned before the cut: in full mode
+each group holds what the last of them acknowledged or the step in flight's state, so a lost
+acknowledged record fails (a closed group stays closed, a created one with an acknowledged batch
+holds it); in plain mode a power loss keeps a prefix ([sync-mode](sync-mode.md), "What
+survives"), so any state up to the step in flight's passes.
 
 | Case | Rows | The operation |
 |---|---|---|
@@ -107,9 +136,14 @@ acknowledged record and the operation whole or absent, and reads every file its 
 | `bounds` | T8 | the first open after damage bounds a group |
 | `lose` | T9, T10 | the bounded group's reader loses it, with its artifacts |
 | `open_killed` | T13 | a delete killed after each mutation, then the open that finishes it |
+| `killed_checkpoint` | L7 | b's checkpoint killed after each mutation, then the open that recovers b |
+| `killed_reclaim` | L7 | the same, the open also reclaiming b's old artifacts |
 | `checkpoint` | L3 | a checkpoint of a group with a block |
+| `sealed` | L8 | a sealer's checkpoint record naming a file written and synced in another directory |
+| `staged` | L8 | the same record staged with `stage`'s default order |
 | `segment` | L5 | a checkpoint whose turn releases the oldest segment |
 | `reclaim` | L6 | a checkpoint, then the reclaim of the old artifacts |
+| `owned_create` | O1 | an owned journal's create and first append; with no manifest left, a create succeeds |
 | `owned_append` | O1 | an owned journal's append |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |
