@@ -62,7 +62,7 @@ mode and the cut that leaves the record naming a missing or torn file.
 
 | # | Record | Names | Today | Unsafe |
 |---|---|---|---|---|
-| L1 | A batch (`start_append`, journal.h:397) | itself | the turn's barrier, `sync_data` | safe: plain keeps a prefix of each group's log ([sync-mode](sync-mode.md), "What survives") |
+| L1 | A batch (`start_append`, journal.h:397), and every turn after the previous one | itself, and the turns before it | the turn's barrier, `sync_data`: in full mode and on Linux durable; in macOS plain mode `fsync`, which orders nothing | plain: a later turn's sector kept, an earlier turn's dropped: recovery reads the gap as damage and loses every group the damaged block names, though its records were durable before the cut (strata's running cut; [below](#l1-a-turn-and-the-next-in-plain-mode)) |
 | L2 | A create's first record, a checkpoint naming no artifact (`create_shared`, journal.h:609) | the table's create (T6) | T6's commit before the turn | safe once T6 is |
 | L3 | A checkpoint publication (`start_checkpoint`, journal.h:470; staged by `enqueue_turn`) | its artifacts | the artifacts' `Sync` and `DirectorySync` (artifact.h:197, 201), then the turn's barrier; no ordering point between | plain: the record kept, an artifact's bytes or name dropped: a checkpoint naming a missing or torn artifact (strata's 748) |
 | L4 | A closed group's record staged again by a recover (`recover_shared`, journal.h:645) | the artifacts T3's entry named | T3's commit | safe once T3 is |
@@ -97,6 +97,43 @@ directory `fsync` where they replace a sync and one device flush where they add 
 an `fsync` of the files and the directory. A table commit in full mode makes three device flushes
 (two ordering points and the directory sync) where it made two before: the IO contract does not
 promise that an ordering point is durable, though PosixIO's full mode makes it so.
+
+## L1: a turn and the next, in plain mode
+
+strata's running cut (`review-running-cut` of strata-close-flush-both-devices's review, finding
+F2: a write, an ordinary checkpoint racing a second write at k 0, a trailing write, then a power
+cut with each drive's cache kept by the coin, plain mode, two disks) reopens with "the turn log
+lost this group" in seeds 3, 4 and 5 of 8. Dumped at the cut (job 261208-112537-3eec46; seed 3
+below; seeds 4 and 5 lose it the same way, a few bytes apart), one segment of 1,024-byte blocks, two sectors
+and 1,008 data bytes each:
+
+| Step | What the turn log holds | After a power cut |
+|---|---|---|
+| strata's journal flush before its commit (`Host::flush_device`) | turns 1-14: group 5's records 1-15, checkpoint 12 | on the medium |
+| turn 15, the racing write | record 16, data positions 1883-1979, in sector 3 (block 1) | in the drive's cache |
+| the checkpoint record's ordering point (L8), then turn 16 | checkpoint 17, positions 1979-2259: the end of sector 3, then sector 4, which opens block 2 with a header whose manifest names block 1's group 5 through 17 | in the cache, after turn 15 |
+| turns 17 and 18, the trailing write | records 18 and 19, in sector 4, which each turn writes again | in the cache, in no order with turn 16 |
+
+The cut keeps sector 4 as turn 18 wrote it and sector 3 as turn 15 wrote it. Recovery reads turns
+1-15 whole, turn 16 without its record (sector 3 ends at 1979) but with its end-of-turn record,
+and turns 17 and 18 whole. An incomplete turn before a complete one is damage
+([turn-log-damage](turn-log-damage.md), rule 6: a write starts only after every earlier write's
+barrier returned, so a later turn proves the earlier write durable). Block 1's manifest names group
+5 through 17, so the damage bounds group 5 at 17 with no checkpoint after it, and
+`recover_shared` loses the group, although records 1-15 were on the medium before the cut.
+
+The cut lands after turn 18's barrier, with turns 16, 17 and 18 in the drive's cache and no
+ordering point between them: a turn's barrier is `File::sync_data`, which is `F_FULLFSYNC` in full
+mode, a durable `fdatasync` on Linux, and on macOS plain a bare `fsync`, which pushes the turn into
+the cache and orders it ahead of nothing. Recovery's damage rules assume each turn's barrier orders
+it ahead of the next turn's write; macOS plain mode breaks that whenever two turns follow the last
+ordering point. The probe finds it at k 0, where the racing write lands between strata's flush and
+the checkpoint record; any two turns after an ordering point can do the same.
+
+The ordering point that closes it: between each turn's barrier and the next turn's write, in
+plain mode, so the drive persists the turns in order and a cut keeps a prefix of them, the
+first one it drops torn at most. Full mode and Linux need none: their barrier is durable.
+`journal_turn_log_power_flushed` reproduces the loss without strata.
 
 ## The delete's ordering points, in order
 
