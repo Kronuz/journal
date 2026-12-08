@@ -47,9 +47,9 @@ void expect(std::size_t actual, std::size_t wanted, const std::string& what) {
 	check(actual == wanted, what + ": " + std::to_string(actual) + ", wanted " + std::to_string(wanted));
 }
 
-// seam: IO::sync_files and sync_data_files calls, one per file; seam_calls: sync_files calls; direct:
-// File::sync and sync_data made past them.
-struct Counts { std::size_t seam = 0, seam_calls = 0, seam_data = 0, direct = 0, direct_data = 0, directory = 0; };
+// seam: the files IO::sync_files, sync_data_files and order_files_and_directory take, one per file;
+// orders: ordering points; direct: File::sync and sync_data made past them.
+struct Counts { std::size_t seam = 0, orders = 0, seam_data = 0, direct = 0, direct_data = 0, directory = 0; };
 
 // A file that counts the syncs made on it directly; the seam unwraps it to the inner file.
 class CountedFile final : public j::File {
@@ -85,8 +85,13 @@ public:
 	void sync_directory() override { ++counts.directory; if (!skip_) { io_->sync_directory(); } }
 	void flush_device() override { io_->flush_device(); }
 	void sync_files(std::span<j::File* const> files) override {
-		++counts.seam_calls;
 		for (auto* file : files) { ++counts.seam; if (!skip_) { static_cast<CountedFile&>(*file).inner->sync(); } }
+	}
+	void order_files_and_directory(std::span<j::File* const> files) override {
+		++counts.orders;
+		std::vector<j::File*> inner;
+		for (auto* file : files) { ++counts.seam; inner.push_back(static_cast<CountedFile&>(*file).inner.get()); }
+		if (!skip_) { io_->order_files_and_directory(inner); }
 	}
 	void sync_data_files(std::span<j::File* const> files) override {
 		for (auto* file : files) { ++counts.seam_data; if (!skip_) { static_cast<CountedFile&>(*file).inner->sync_data(); } }
@@ -102,7 +107,8 @@ private:
 const j::Identity host_identity{'H', 'O', 'S', 'T'};
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
 
-// A host's table commit syncs its shard file once through the seam, then the directory once.
+// A host's table commit orders its shard file through the seam, orders its renames, then syncs the
+// directory once (docs/mechanisms/record-order.md).
 void host_table() {
 	fl::filesystem disk; disk.make_directory("host");
 	auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
@@ -112,14 +118,15 @@ void host_table() {
 	check(opened.seam_data >= 1, "the turn log's open record flushes through the seam");
 	check(opened.seam >= 1, "the layout record's sync reaches the seam");
 	host.create_group(7); host.commit_transitions(0);
-	expect(io->counts.seam - opened.seam, 1, "a table commit makes one seam sync");
+	expect(io->counts.seam - opened.seam, 1, "a table commit takes its shard file through the seam once");
 	expect(io->counts.direct - opened.direct, 0, "a table commit syncs no file past the seam");
+	expect(io->counts.orders - opened.orders, 2, "a table commit makes two ordering points, before and after its renames");
 	expect(io->counts.directory - opened.directory, 1, "a table commit syncs the directory once");
 }
 
 // journal-clean-close A4: N closes staged (Close::deferred) sync nothing; one commit_closes then
-// syncs their shard files with one seam call and the directory once, where N closes made now sync
-// N times each.
+// orders their shard files with one ordering point, its renames with another, and syncs the
+// directory once, where N closes made now do each N times.
 void commit_closes() {
 	fl::filesystem disk; disk.make_directory("host");
 	auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
@@ -132,14 +139,14 @@ void commit_closes() {
 	while (!host.driver(0).idle()) { host.driver(0).commit(); }
 	auto before = io->counts;
 	for (std::uint64_t group = 1; group <= groups; ++group) { host.close_group(group, 1, "m1", j::Close::deferred); }
-	expect(io->counts.seam_calls - before.seam_calls + io->counts.directory - before.directory, 0, "staging " + std::to_string(groups) + " closes syncs nothing");
+	expect(io->counts.seam - before.seam + io->counts.orders - before.orders + io->counts.directory - before.directory, 0, "staging " + std::to_string(groups) + " closes syncs nothing");
 	expect(host.commit_closes(), groups, "commit_closes closes every staged group");
-	expect(io->counts.seam_calls - before.seam_calls, 1, "one commit_closes syncs the shard files with one seam call");
-	expect(io->counts.directory - before.directory, 1, "and the directory once");
+	expect(io->counts.orders - before.orders, 2, "one commit_closes makes two ordering points");
+	expect(io->counts.directory - before.directory, 1, "and syncs the directory once");
 	before = io->counts;
 	for (std::uint64_t group = groups + 1; group <= 2 * groups; ++group) { host.close_group(group, 1, "m1"); }
-	expect(io->counts.seam_calls - before.seam_calls, groups, "the same closes made now sync once each");
-	expect(io->counts.directory - before.directory, groups, "and the directory once each");
+	expect(io->counts.orders - before.orders, 2 * groups, "the same closes made now make two each");
+	expect(io->counts.directory - before.directory, groups, "and sync the directory once each");
 	for (std::uint64_t group = 1; group <= 2 * groups; ++group) { check(host.status(group) == j::GroupStatus::closed, "group " + std::to_string(group) + " is closed"); }
 }
 
@@ -215,7 +222,7 @@ void open_cost(std::size_t groups) {
 	const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 	const auto& c = io->counts;
 	std::cout << "open_cost: " << groups << " groups, " << elapsed << " ms total, " << elapsed * 1000 / static_cast<double>(groups)
-		<< " us per group; seam " << c.seam << " files, " << c.seam_data << " data, directory " << c.directory
+		<< " us per group; seam " << c.seam << " files, " << c.seam_data << " data, " << c.orders << " orders, directory " << c.directory
 		<< "; direct " << c.direct << " files, " << c.direct_data << " data\n";
 	std::filesystem::remove_all(path);
 }

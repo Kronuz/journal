@@ -91,6 +91,8 @@ public:
 		if (sync_fails) { sync_fails = false; throw std::system_error(EIO, std::generic_category(), "the directory sync failed"); }
 		io_->sync_directory();
 	}
+	// An ordering point is not the directory sync sync_fails arms: a commit's comes after its renames.
+	void order_files_and_directory(std::span<j::File* const> files) override { io_->order_files_and_directory(files); }
 	void flush_device() override {
 		++flushes;
 		if (flush_fails) { flush_fails = false; throw std::system_error(EIO, std::generic_category(), "the device flush failed"); }

@@ -408,7 +408,9 @@ void split_orphan() {
 		for (std::size_t i = 0; i < 80; ++i) { host->create_group(ids[i]); turns.stage(j::TurnRecord{ids[i], 1, j::TurnRecordKind::Checkpoint, std::string(40, 'x') + std::to_string(ids[i])}); }
 		idle::commit(*host);
 		check(idle::shard_files(disk, 7) == 1, "split_orphan: eighty open entries fit one shard");
-		disk.add_fault(fl::fault{fl::op::sync_directory, 1, EIO, true});
+		// The commit's second directory call: its ordering point after the renames (the first orders
+		// the `.pending` files ahead of them).
+		disk.add_fault(fl::fault{fl::op::sync_directory, 2, EIO, true});
 		bool threw = false;
 		try { idle::park(*host); } catch (const std::exception&) { threw = true; }
 		disk.clear_faults();

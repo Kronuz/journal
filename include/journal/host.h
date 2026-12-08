@@ -529,9 +529,10 @@ private:
 		std::erase_if(shard, [](const auto& item) { return host_detail::filed(item.second); });
 	}
 	// Replaces the shards the groups' entries fall in: writes each `.pending`, orders them all with
-	// one ordering point, renames them, then orders the directory once; the groups' views see their
-	// ranges. The ordering points keep every rename behind its bytes and every later removal (the
-	// caller's, a split node's, the log's) behind the renames, in every flush mode
+	// one ordering point, renames them, orders the directory, then syncs it, so the commit is durable
+	// when it returns (IO::order_files_and_directory promises order, not durability); the groups'
+	// views see their ranges. The ordering points keep every rename behind its bytes and every later
+	// removal (the caller's, a split node's, the log's) behind the renames, in every flush mode
 	// (docs/mechanisms/record-order.md). When a slot holds a founding, the device is also flushed
 	// before the renames and after the directory's ordering point, so the entry is durable before
 	// any artifact it reserves is named. A shard holds the open and lost entries in memory under its
@@ -578,6 +579,7 @@ private:
 			io_->replace(host_detail::shard_name(write.shard) + ".pending", host_detail::shard_name(write.shard));
 		}
 		io_->order_files_and_directory({});
+		io_->sync_directory();
 		if (founding) { io_->flush_device(); }
 		for (auto slot : slots) { orphans_[slot].clear(); }
 		for (auto shard : split) {
