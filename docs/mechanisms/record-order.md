@@ -87,7 +87,8 @@ mode and the cut that leaves the record naming a missing or torn file.
 | T1, T2 | 1, 2, 4 | The layout's `replace_file` orders its file and every earlier push ahead of its rename, orders the directory after it, ahead of the old logs' removal, and syncs it. |
 | T13 | 3 | `Host::open` begins with an ordering point, before its first removal. |
 | L3, L8 | 1 | A checkpoint record's turn is ordered, staged or sealed, whatever order it was staged with (`turn_order`): the turn driver makes an ordering point before writing it, so a caller's files synced before the record precede it on the turn log's device. |
-| L5 | 2 | `TurnLog::reclaim` makes an ordering point before every release, the first included. |
+| L1 | 1 | In macOS plain mode a turn's barrier, `File::sync_data`, is `F_BARRIERFSYNC` (completion's `sync_call`, faultlab's `call_for`; D198): still one call per turn, now ordering the turn ahead of every later write. Full mode and Linux are unchanged: their barrier is durable. |
+| L5 | 1, 2 | `TurnLog::reclaim` makes an ordering point before every release, the first included, and one after the last in place of its directory sync, so a recycled segment's rename precedes the next write into it. The calls are the same in full mode and on Linux, where the ordering point is the directory sync. |
 | L6, O2 | 2 | `ReclaimMutation` makes an ordering point (`OrderFiles`) before its first removal. |
 | L7 | 3 | Before it writes its open record, the turn log orders the segment holding the newest epoch's last item it read: one turn is in flight at a time, so that segment holds the only bytes the dead process may not have synced. |
 | O1 | 1 | `PublicationSteps` orders the pending manifest (`OrderFiles`) in place of its `Sync`, so its bytes and every earlier push precede the rename. The create reserves nothing: the first manifest's rename is its commit point, after the data file and the lock are ordered. A directory without `manifest` holds no journal, and a create there takes an interrupted create's lock and data file over; one with it is never created over, damaged or not. |
@@ -132,7 +133,9 @@ the checkpoint record; any two turns after an ordering point can do the same.
 
 The ordering point that closes it: between each turn's barrier and the next turn's write, in
 plain mode, so the drive persists the turns in order and a cut keeps a prefix of them, the
-first one it drops torn at most. Full mode and Linux need none: their barrier is durable.
+first one it drops torn at most. Full mode and Linux need none: their barrier is durable. The
+barrier itself is that point (D198): in macOS plain mode `sync_data` issues `F_BARRIERFSYNC` in
+place of `fsync`, still one call per turn, which recovery's rule 6 and the manifest rule assume.
 
 ### The class: what a plain cut may keep out of order after a flush
 
@@ -156,8 +159,14 @@ the old segment's name, each sector reads as damage (it verifies under neither s
 manifest names its groups, and every group is lost. So two plain-mode writes need an ordering
 point ahead of them:
 
-1. A turn's write, after the previous turn's barrier (L1).
-2. The first write into a recycled segment, after the reclaim's rename (L5).
+1. A turn's write, after the previous turn's barrier (L1): the barrier orders it (D198, in
+   completion and faultlab).
+2. The first write into a recycled segment, after the reclaim's rename (L5): the reclaim ends
+   with an ordering point in place of its directory sync, one per reclaim.
+
+`journal_turn_log_power_reclaim` runs the flushed sweep with each turn's barrier ordered by the
+test's IO, so it isolates the second member at any completion and faultlab pin: it fails when
+the reclaim ends with a directory sync and passes with its ordering point.
 
 ## The delete's ordering points, in order
 
@@ -217,6 +226,11 @@ What a new group (`layout_new`, `transition`) may recover, per mode:
 | `owned_append` | O1 | an owned journal's append |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |
+
+`test/turn_log_power_test.cc` sweeps the turns after a device flush in plain mode ([the
+class](#the-class-what-a-plain-cut-may-keep-out-of-order-after-a-flush)):
+`journal_turn_log_power_flushed` (L1 and L5, with the pinned completion and faultlab) and
+`journal_turn_log_power_reclaim` (L5 alone, each turn's barrier ordered by the test's IO).
 
 ## Cost
 

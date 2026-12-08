@@ -395,7 +395,8 @@ private:
 	// Releases segments from the oldest while no live record remains in them: recycled into
 	// the spare pool while it is short, removed otherwise. Each release follows an ordering point,
 	// so the turns that superseded its records precede it and it precedes the next: a power cut
-	// undoes only the newest of them and the turns left stay contiguous (record-order.md, L5).
+	// undoes only the newest of them and the turns left stay contiguous. One more after the last
+	// orders a recycled segment's rename ahead of the next write into it (record-order.md, L5).
 	void reclaim() {
 		bool changed = false;
 		while (!data_segments_.empty() && *data_segments_.begin() != segment_ && !live_counts_.contains(*data_segments_.begin())) {
@@ -409,7 +410,7 @@ private:
 			} else { io_.remove(turn_log_detail::segment_name(oldest)); ++stats_.segments_removed; }
 			changed = true;
 		}
-		if (changed) { io_.sync_directory(); }
+		if (changed) { io_.order_files_and_directory({}); }
 	}
 	// While a turn is in flight, the sector its write rewrites reads from partial_.
 	turn_log_detail::Held held(std::uint64_t segment) const {

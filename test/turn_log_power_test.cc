@@ -189,13 +189,43 @@ void run(std::uint64_t seed, std::uint64_t cut, std::uint64_t second, unsigned t
 	}
 }
 
+// Whether the flushed sweep's IO orders each turn's barrier ahead of every later write, as macOS
+// plain mode's sync_data does (D198), so the sweep tests only the turn log's own ordering points
+// (record-order.md, L5), whatever completion and faultlab the journal pins.
+bool ordered_turns = false;
+class TurnIO final : public j::IO {
+public:
+	explicit TurnIO(fl::filesystem& disk) : io_(disk) {}
+	j::FilesystemClass directory_filesystem() const override { return io_.directory_filesystem(); }
+	j::DirectoryTrust directory_trust() const override { return io_.directory_trust(); }
+	std::unique_ptr<j::OwnerLock> acquire_owner(bool create) override { return io_.acquire_owner(create); }
+	void open_existing_read_only_into(std::string_view name, j::File& file) override { io_.open_existing_read_only_into(name, file); }
+	bool open_reclaim_candidate_read_only_into(std::string_view name, j::File& file) override { return io_.open_reclaim_candidate_read_only_into(name, file); }
+	std::unique_ptr<j::File> open_reclaim_candidate_read_only(std::string_view name) override { return io_.open_reclaim_candidate_read_only(name); }
+	std::unique_ptr<j::File> open_existing(std::string_view name) override { return io_.open_existing(name); }
+	std::unique_ptr<j::File> open_existing_read_only(std::string_view name) override { return io_.open_existing_read_only(name); }
+	std::unique_ptr<j::File> create_exclusive(std::string_view name) override { return io_.create_exclusive(name); }
+	void replace(std::string_view source, std::string_view destination) override { io_.replace(source, destination); }
+	void remove(std::string_view name) override { io_.remove(name); }
+	std::unique_ptr<j::DirectoryCursor> scan_directory() override { return io_.scan_directory(); }
+	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { return io_.open_reclaim_candidate(name); }
+	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
+	void sync_files(std::span<j::File* const> files) override { io_.sync_files(files); }
+	void sync_data_files(std::span<j::File* const> files) override { io_.sync_data_files(files); if (ordered_turns) { io_.order_files_and_directory({}); } }
+	void sync_files_and_directory(std::span<j::File* const> files) override { io_.sync_files_and_directory(files); }
+	void order_files_and_directory(std::span<j::File* const> files) override { io_.order_files_and_directory(files); }
+private:
+	fl::io io_;
+};
+
 // Plain mode's power cut after a device flush: the flush makes every turn before it durable, so
 // each group keeps at least what it held then, a state it was in, and recovery reports no damage.
 // The turns after the flush reach the drive only in its cache; a cut may keep any prefix of them,
 // never a later turn without an earlier one (record-order.md, L1). Returns whether recovery lost a
 // group or reported damage.
 bool flushed_run(std::uint64_t seed, std::uint64_t cut, unsigned turns, unsigned flush_at) {
-	fl::filesystem disk; open_mode(disk, Mode::plain); fl::io io(disk); Workload work(seed);
+	fl::filesystem disk; open_mode(disk, Mode::plain); TurnIO io(disk); Workload work(seed);
 	j::TurnRecovery recovered; Model durable;
 	const auto at = "flushed seed " + std::to_string(seed) + " cut " + std::to_string(cut);
 	try {
@@ -234,7 +264,7 @@ bool flushed_run(std::uint64_t seed, std::uint64_t cut, unsigned turns, unsigned
 void flushed(std::uint64_t seeds, std::uint64_t first) {
 	std::uint64_t points = 0, lost = 0;
 	for (std::uint64_t seed = first; seed < first + seeds; ++seed) {
-		fl::filesystem disk; open_mode(disk, Mode::plain); fl::io io(disk); Workload work(seed); j::TurnRecovery recovered;
+		fl::filesystem disk; open_mode(disk, Mode::plain); TurnIO io(disk); Workload work(seed); j::TurnRecovery recovered;
 		std::uint64_t flushed_at = 0;
 		{
 			j::TurnLog log(io, identity, recovered, options);
@@ -245,7 +275,7 @@ void flushed(std::uint64_t seeds, std::uint64_t first) {
 		}
 		for (std::uint64_t cut = flushed_at + 1; cut <= disk.mutations(); ++cut, ++points) { lost += flushed_run(seed, cut, 60, 30); }
 	}
-	std::cout << "block " << options.block_bytes << ", flushed: " << points << " cuts after a device flush, " << lost << " lost a group or reported damage\n";
+	std::cout << "block " << options.block_bytes << (ordered_turns ? ", flushed, turns ordered: " : ", flushed: ") << points << " cuts after a device flush, " << lost << " lost a group or reported damage\n";
 }
 
 constexpr std::uint64_t sector = d::sector_bytes;
@@ -621,8 +651,10 @@ int main(int argc, char** argv) {
 		std::cout << checks << " checks, " << failures << " failures\n";
 		return failures ? 1 : 0;
 	}
-	// turn_log_power_test flushed [SEEDS [FIRST_SEED [BLOCK_BYTES]]]: plain mode, cut after a device flush.
-	if (argc > 1 && std::string_view(argv[1]) == "flushed") {
+	// turn_log_power_test flushed|reclaim [SEEDS [FIRST_SEED [BLOCK_BYTES]]]: plain mode, cut after a
+	// device flush; reclaim orders each turn's barrier in the test's IO.
+	if (argc > 1 && (std::string_view(argv[1]) == "flushed" || std::string_view(argv[1]) == "reclaim")) {
+		ordered_turns = std::string_view(argv[1]) == "reclaim";
 		const std::uint64_t seeds = argc > 2 ? std::stoull(argv[2]) : 8, first = argc > 3 ? std::stoull(argv[3]) : 1;
 		const std::uint32_t only = argc > 4 ? static_cast<std::uint32_t>(std::stoul(argv[4])) : 0;
 		const std::pair<std::uint32_t, std::uint64_t> geometries[] = {{512, 8}, {4096, 4}, {2048, 8}, {1024, 8}};

@@ -10,6 +10,13 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- A plain-mode power cut after a turn-log segment is recycled no longer loses every group. The
+  reclaim renamed the segment and synced the directory, which on macOS plain orders nothing, so a
+  cut could keep the next turn's write into the segment and drop the rename: no sector verified,
+  every group was lost. The reclaim now ends with an ordering point in place of that directory
+  sync, the same call in full mode and on Linux
+  ([docs/mechanisms/record-order.md](docs/mechanisms/record-order.md), L5).
+
 - No power cut in any flush mode leaves a journal record naming a missing or torn file
   ([docs/mechanisms/record-order.md](docs/mechanisms/record-order.md)). In plain mode on macOS a
   sync only pushes into the drive's cache, so a cut could keep a record and drop what it names: an
