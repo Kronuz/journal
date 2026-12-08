@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Applies one named mutant to the checkout, builds the test that must kill it, and runs it:
 # exit 0 when the test fails (killed), 1 when it passes (survived). `mutants.py NAME [cmake flags]`.
+# `mutants.py --build NAME [cmake flags]` only builds it at .scratch/m-NAME/ and restores the
+# source: a fails-without job's --build, whose command runs that test plainly. A mutant whose path
+# is a list applies each (path, old, new) in it.
 import os, subprocess, sys
 
 MUTANTS = {
@@ -256,22 +259,44 @@ MUTANTS = {
         "\t\t\t// barrier never ran. Seal that selected namespace before using it.\n\t\t\tio_.sync_directory();\n",
         "\t\t\t// barrier never ran. Seal that selected namespace before using it.\n",
         "journal_record_order_test", ["served_owned", "full"]),
+    # Every ordering point and directory sync of the open's namespace (T13, L7, the preallocation's
+    # sync_directory): a close the kill left in the table is served, then lost. One alone survives.
+    "served-names-unsealed": ([
+        ("include/journal/host.h", "\t\tio_->order_files_and_directory({});\n\t\tauto names = scan();\n", "\t\tauto names = scan();\n"),
+        ("include/journal/turn_log.h", "\t\tif (newest_segment_) { File* files[1]{&reader(*newest_segment_)}; io_.order_files_and_directory(files); }\n", ""),
+        ("include/journal/turn_log.h", "detail::sync_file(io_, *file); io_.sync_directory(); ++stats_.segments_prepared;",
+            "detail::sync_file(io_, *file); ++stats_.segments_prepared;"),
+        ], None, None, "journal_record_order_test", ["served_close", "full"]),
 }
 
-def main():
-    name, flags = sys.argv[1], sys.argv[2:]
+def build(name, flags):
     path, old, new, target, args = MUTANTS[name]
-    text = open(path).read()
-    if text.count(old) != 1:
-        print(f"mutant {name}: the original text occurs {text.count(old)} times"); return 2
-    open(path, "w").write(text.replace(old, new))
-    build = f".scratch/m-{name}"
+    edits = path if isinstance(path, list) else [(path, old, new)]
+    originals = {path: open(path).read() for path, _, _ in edits}
+    texts = dict(originals)
+    for path, old, new in edits:
+        if texts[path].count(old) != 1:
+            sys.exit(f"mutant {name}: the original text occurs {texts[path].count(old)} times in {path}")
+        texts[path] = texts[path].replace(old, new)
+    out = f".scratch/m-{name}"
     os.makedirs(".scratch", exist_ok=True)
-    with open(build + ".log", "w") as log:
-        subprocess.run(["cmake", "-S", ".", "-B", build, "-DCMAKE_BUILD_TYPE=Debug", *flags], check=True, stdout=log, stderr=log)
-        subprocess.run(["cmake", "--build", build, "--target", target, "-j4"], check=True, stdout=log, stderr=log)
     try:
-        result = subprocess.run([f"{build}/{target}", *args], timeout=180, capture_output=True, text=True)
+        for path, text in texts.items():
+            open(path, "w").write(text)
+        with open(out + ".log", "w") as log:
+            subprocess.run(["cmake", "-S", ".", "-B", out, "-DCMAKE_BUILD_TYPE=Debug", *flags], check=True, stdout=log, stderr=log)
+            subprocess.run(["cmake", "--build", out, "--target", target, "-j4"], check=True, stdout=log, stderr=log)
+    finally:
+        for path, text in originals.items():
+            open(path, "w").write(text)
+    return [f"{out}/{target}", *args]
+
+def main():
+    if sys.argv[1] == "--build":
+        print(" ".join(build(sys.argv[2], sys.argv[3:]))); return 0
+    command = build(sys.argv[1], sys.argv[2:])
+    try:
+        result = subprocess.run(command, timeout=180, capture_output=True, text=True)
         print(result.stdout[-2000:], result.stderr[-2000:])
         killed = result.returncode != 0
     except subprocess.TimeoutExpired:

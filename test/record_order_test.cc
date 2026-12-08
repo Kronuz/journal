@@ -66,6 +66,7 @@ struct State {
 	bool operator==(const State&) const = default;
 };
 const State absent{"(absent)", {}};  // the group, or the owned journal, does not exist
+const State closed{"(closed)", {}};  // the group is closed
 std::string show(const State& state) {
 	std::string text = "{" + state.bundle + ":";
 	for (const auto& batch : state.batches) { text += " " + batch; }
@@ -430,13 +431,15 @@ void served(bool plain, const std::string& name, const fl::filesystem& base, con
 	}
 	std::cout << name << ", " << mode_name(plain) << ": " << total << " mutations, " << (total + 1) * draws << " kills then cuts; failing kills:" << (failing.empty() ? " none" : failing) << '\n';
 }
-// A host's restart serves each of `groups` it holds: absent when none or lost.
+// A host's restart serves each of `groups` it holds: absent when none or lost, its status when
+// closed (opening it would reopen it with a commit of its own), else what its open recovers.
 Serve host_serve(std::vector<std::uint64_t> groups) {
 	return [groups](fl::filesystem& disk) {
 		Served out; Node node(disk);
 		for (auto id : groups) {
 			const auto status = node.host->status(id);
 			if (status == j::GroupStatus::none || status == j::GroupStatus::lost) { out[id] = absent; continue; }
+			if (status == j::GroupStatus::closed) { out[id] = closed; continue; }
 			try { node[id].open(); out[id] = node[id].recovered; } catch (const j::Corruption&) { out[id] = unserved; }
 		}
 		return out;

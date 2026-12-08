@@ -23,7 +23,7 @@ no sync reached:
 |---|---|---|---|
 | The turn in flight: its write returned, its barrier did not. A turn never crosses a segment, so its bytes are in one segment, the one holding the newest epoch's last item | `TurnLog::recover`, which keeps the turn when it reads back whole | The `TurnLog` constructor's ordering point over that segment, before the open record; then the new segment's `sync_file` and `sync_directory` and the open record's barrier | L7 |
 | Namespace changes after the last directory sync: a table commit's renames, a segment's recycle, a delete's or a reclaim's removals | `Host::open`'s scan, `load_table`, the turn log's scan | `Host::open`'s first ordering point, then the open's directory syncs: the new segment's preallocation (`sync_file`, `sync_directory`), and a closed group's reopen commit | T13 |
-| An owned journal's manifest rename | the owned `recover` | its `sync_directory` before it serves | O3 |
+| An owned journal's manifest rename | the owned `recover` | its `sync_directory` before `recover` returns (a consumer acts on what `replay` and `restore` passed only after) | O3 |
 
 A table shard's, an artifact's or an owned manifest's bytes are never in this list: each is
 ordered or synced before the rename or the record that makes recovery read it (T3, L3, O1), so
@@ -50,7 +50,8 @@ newest, a table shard or an artifact.
 `test/record_order_test.cc`, one CTest entry per case and mode
 (`journal_record_order_served_<case>_<mode>`). Each kills an operation after each of its
 mutations (`power_off_after`, then `power_on`: the process dies and every byte stays), restarts and
-serves every group (in plain mode then flushes the device, as a consumer does), cuts the power
+serves every group (a closed one by its status: opening it would reopen it with a commit of its
+own; in plain mode then flushes the device, as a consumer does), cuts the power
 under the twelve crash draws, and restarts again: each group must serve exactly what the first
 restart served.
 
@@ -58,7 +59,7 @@ restart served.
 |---|---|
 | `served_checkpoint` | b's checkpoint: its artifacts and its publication's turn |
 | `served_append` | a new group's create and batch, then b's batch |
-| `served_close` | a's close: the table commit |
+| `served_close` | a's close: the table commit, served as a's closed status |
 | `served_found` | a found: its table commits and its first publication |
 | `served_owned` | an owned journal's append, checkpoint and reclaim |
 
@@ -68,7 +69,8 @@ Mutants (`test/mutants.py`):
 |---|---|---|
 | `served-turn-unordered` | the segment's ordering point (L7) | `served_checkpoint`, `served_append`, `served_found`, both modes; strata's `crash full\|plain kill later` sweep as at journal:a2f10bf (full 16 FAIL; plain 14 FAIL, 6 BLOCKED) |
 | `served-manifest-unsealed` | the owned recover's `sync_directory` (O3) | `served_owned`, both modes |
+| `served-names-unsealed` | `Host::open`'s first ordering point (T13), L7 and the preallocation's `sync_directory` | `served_close`, both modes (kill 11: a's close served, then lost) |
 
-The names have no single sync point: without `Host::open`'s first ordering point, or without the
-preallocation's `sync_directory`, every served case still passes, since a later directory sync
-or full-mode sync of the same open makes them durable.
+The names have no single sync point: without any one of T13, L7 or the preallocation's
+`sync_directory`, `served_close` still passes, since another ordering point or directory sync of
+the same open makes the table's renames durable; `served-names-unsealed` removes all three.
