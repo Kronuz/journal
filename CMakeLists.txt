@@ -29,7 +29,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.scratch")  # the tests' state
 	# faultlab's faultfs, the crash model the power-loss tests and fuzzers run on; test-only. It
 	# reuses the completion target declared above.
-	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 0d1d33d663ad17e1b5c1c22dcc3072eb33fb3dc9)
+	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 86f9ce0520ec772112a8b714418f509064282ff4)
 	FetchContent_MakeAvailable(faultlab)
 	set(faultfs_tests journal framing turn_log turn_log_power shared_store driver host host_delete placement turn_seal sync_seam lost_bound store_found)
 	foreach(t journal inventory admission framing turn_log turn_log_power shared_store crc_fixture driver host host_delete placement turn_seal sync_seam lost_bound store_found)
