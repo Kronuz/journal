@@ -164,6 +164,10 @@ point ahead of them:
 2. The first write into a recycled segment, after the reclaim's rename (L5): the reclaim ends
    with an ordering point in place of its directory sync, one per reclaim.
 
+A fresh segment's creation (`preallocate`) needs no ordering point: a cut that drops the create
+drops every write into the file with it, so recovery reads the log as ending at the segment before,
+while a dropped rename leaves the writes under an older segment's name, where they read as damage.
+
 `journal_turn_log_power_reclaim` runs the flushed sweep with each turn's barrier ordered by the
 test's IO, so it isolates the second member at any completion and faultlab pin: it fails when
 the reclaim ends with a directory sync and passes with its ordering point.

@@ -11,7 +11,7 @@ set(TASK_ASIO OFF)
 # completion::task: completion_ref, InlineCompletion and HeldCompletion over task.hh.
 set(COMPLETION_TASK ON)
 set(COMPLETION_ASIO OFF)
-FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9ca83cca400ee5318f74aa480b56a4b9d4ff48ec)
+FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9289796612910bf2cb95d2cfa98094e46ae6a85e)
 # Fixed-vector reservation accounting shared with managed local storage.
 FetchContent_Declare(allocators GIT_REPOSITORY https://github.com/Kronuz/allocators.git GIT_TAG 51da477219510c1aed1eb395099e644493304841)
 # CRC-32C: one implementation, header-only, no dependencies.
@@ -29,7 +29,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.scratch")  # the tests' state
 	# faultlab's faultfs, the crash model the power-loss tests and fuzzers run on; test-only. It
 	# reuses the completion target declared above.
-	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 86f9ce0520ec772112a8b714418f509064282ff4)
+	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 1704d84029447c5c9d928e79a991a3f251d1be91)
 	FetchContent_MakeAvailable(faultlab)
 	set(faultfs_tests journal framing turn_log turn_log_power shared_store driver host host_delete placement turn_seal sync_seam lost_bound store_found)
 	foreach(t journal inventory admission framing turn_log turn_log_power shared_store crc_fixture driver host host_delete placement turn_seal sync_seam lost_bound store_found)

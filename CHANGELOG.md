@@ -10,6 +10,11 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- Pins completion at 9289796 and faultlab at 1704d84, where macOS plain `sync_data` is
+  `F_BARRIERFSYNC`: a turn's barrier orders it ahead of the next turn, so a plain cut no longer
+  keeps a later turn's sector and drops an earlier one, which recovery read as damage and lost
+  every group the block named ([docs/mechanisms/record-order.md](docs/mechanisms/record-order.md), L1).
+
 - A plain-mode power cut after a turn-log segment is recycled no longer loses every group. The
   reclaim renamed the segment and synced the directory, which on macOS plain orders nothing, so a
   cut could keep the next turn's write into the segment and drop the rename: no sector verified,

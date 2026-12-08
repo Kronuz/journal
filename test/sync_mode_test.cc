@@ -206,7 +206,8 @@ Windows host_windows(j::FlushMode mode) {
 }
 
 // macOS: full makes F_FULLFSYNC and never a bare barrier, ending on a full flush; plain never
-// makes F_FULLFSYNC. A turn's data barrier is exactly the call sync_call names for File::sync_data.
+// makes F_FULLFSYNC, and its turn barrier is one F_BARRIERFSYNC (D198). A turn's data barrier is
+// exactly the call sync_call names for File::sync_data.
 void follows(j::FlushMode mode, const std::vector<Call>& calls, const std::string& what, bool turn) {
 	const auto at = std::string(mode_name(mode)) + " " + what + " " + listing(calls);
 	if (turn && j::host_sync_platform != j::SyncPlatform::linux_kernel) {
@@ -223,7 +224,12 @@ void follows(j::FlushMode mode, const std::vector<Call>& calls, const std::strin
 		}
 		check(has(calls, Call::full_fsync) && !has(calls, Call::barrier_fsync) && staged, "full mode flushes the drive after every fsync: " + at);
 	} else {
-		check(!has(calls, Call::full_fsync) && has(calls, Call::fsync), "plain mode never flushes the drive: " + at);
+		check(!has(calls, Call::full_fsync), "plain mode never flushes the drive: " + at);
+		if (turn) {
+			check(calls == std::vector<Call>{Call::barrier_fsync}, "a plain turn barrier is one F_BARRIERFSYNC: " + at);
+		} else {
+			check(has(calls, Call::fsync), "a plain publication syncs its files: " + at);
+		}
 	}
 }
 
