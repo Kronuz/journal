@@ -133,7 +133,31 @@ the checkpoint record; any two turns after an ordering point can do the same.
 The ordering point that closes it: between each turn's barrier and the next turn's write, in
 plain mode, so the drive persists the turns in order and a cut keeps a prefix of them, the
 first one it drops torn at most. Full mode and Linux need none: their barrier is durable.
-`journal_turn_log_power_flushed` reproduces the loss without strata.
+
+### The class: what a plain cut may keep out of order after a flush
+
+`journal_turn_log_power_flushed` reproduces the loss without strata: T9's workload in plain mode,
+the device flushed before turn 30 of 60, then a power cut after each later mutation, each group
+required to keep what it held at the flush with no damage reported. Each row is one job over 8
+seeds and the four geometries, at journal:ac9d2ce or a scratch commit that adds the orderings
+named (mode-blind, never landed):
+
+| Ordering points added | Cuts | Lost a group or reported damage | Job |
+|---|---|---|---|
+| none (the head) | 2,951 | 1,693 | 261208-113114-a833dc |
+| one after each turn's barrier | 3,911 | 14, all at 512-byte blocks | 261208-113117-dc8a90 |
+| that, and one after a reclaim's renames | 4,076 | 0 | 261208-114154-ad0399 |
+
+The 14 are the class's second member (dumped in 261208-113943-cefc2f, seeds 3, 6 and 7):
+`TurnLog::reclaim` recycles the oldest segment by renaming it to the next segment's name, then
+syncs the directory, which in plain mode orders nothing; a later turn writes into the renamed
+file. A cut keeps the write and drops the rename, so the file holds the new segment's sectors under
+the old segment's name, each sector reads as damage (it verifies under neither segment), no
+manifest names its groups, and every group is lost. So two plain-mode writes need an ordering
+point ahead of them:
+
+1. A turn's write, after the previous turn's barrier (L1).
+2. The first write into a recycled segment, after the reclaim's rename (L5).
 
 ## The delete's ordering points, in order
 
