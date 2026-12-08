@@ -63,6 +63,9 @@ public:
 			if (!recovered.lost.contains(group)) { auto& last = sequences_[group]; last = std::max(last, bound); }
 		}
 		for (auto group : recovered.lost) { lost_.insert(group); }
+		// A killed process's last turn reads back whole while it may be unsynced: ordered ahead of
+		// the open record that names it (docs/mechanisms/record-order.md, L7).
+		if (newest_segment_) { File* files[1]{&reader(*newest_segment_)}; io_.order_files_and_directory(files); }
 		next_segment_ = highest_segment_ + 1;
 		begin_segment();
 		data_segments_.insert(segment_);
@@ -492,6 +495,7 @@ private:
 	IO& io_; Identity identity_; TurnLogOptions options_;
 	std::unique_ptr<File> file_; Spares spares_{options_.spare_segments};
 	std::uint64_t epoch_ = 0, turn_ = 0, segment_ = 0, offset_ = 0, next_segment_ = 1, highest_segment_ = 0;
+	std::optional<std::uint64_t> newest_segment_;  // where recovery read the newest epoch's last item
 	std::map<std::uint64_t, std::uint64_t> sequences_; std::set<std::uint64_t> lost_;
 	std::map<std::uint64_t, std::map<std::uint64_t, Live>> index_; std::map<std::uint64_t, std::size_t> live_counts_;
 	std::map<std::uint64_t, Evicted> evicted_;  // groups no writer holds: evict()
@@ -557,6 +561,8 @@ inline TurnRecovery TurnLog::recover(const TurnLogGroups& known) {
 	}
 	TurnRecovery result;
 	if (opens.empty()) { result.epoch = 1; return result; }
+	// The dead process's last write, the only one that may be unsynced (one turn in flight).
+	for (auto i = items.size(); i-- > 0;) { if (!items[i].gap && items[i].epoch == opens.back().epoch) { newest_segment_ = items[i].segment; break; } }
 	// Turns per epoch: contiguous from the open's kept turn, each complete when its
 	// end-of-turn record counts the records before it. Damage before a later complete turn
 	// (a gap, an incomplete turn, a missing one) costs the groups the next block's manifest
