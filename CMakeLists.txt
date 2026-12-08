@@ -117,6 +117,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# T9 in plain mode: a process crash loses nothing, a power loss only states a group was in.
 	add_test(NAME journal_turn_log_power_plain COMMAND journal_turn_log_power_test plain)
 	set_tests_properties(journal_turn_log_power_plain PROPERTIES TIMEOUT 600)
+	# Plain mode, a power cut after a device flush: every group keeps what the flush made durable.
+	add_test(NAME journal_turn_log_power_flushed COMMAND journal_turn_log_power_test flushed)
+	set_tests_properties(journal_turn_log_power_flushed PROPERTIES TIMEOUT 600)
 	# The shared store's crash points, one entry per driver, so each has its own time under ASan.
 	foreach(d sync tasks)
 		add_test(NAME journal_shared_store_${d} COMMAND journal_shared_store_test 3 ${d})

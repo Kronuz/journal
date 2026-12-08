@@ -189,6 +189,63 @@ void run(std::uint64_t seed, std::uint64_t cut, std::uint64_t second, unsigned t
 	}
 }
 
+// Plain mode's power cut after a device flush: the flush makes every turn before it durable, so
+// each group keeps at least what it held then, a state it was in, and recovery reports no damage.
+// The turns after the flush reach the drive only in its cache; a cut may keep any prefix of them,
+// never a later turn without an earlier one (record-order.md, L1). Returns whether recovery lost a
+// group or reported damage.
+bool flushed_run(std::uint64_t seed, std::uint64_t cut, unsigned turns, unsigned flush_at) {
+	fl::filesystem disk; open_mode(disk, Mode::plain); fl::io io(disk); Workload work(seed);
+	j::TurnRecovery recovered; Model durable;
+	const auto at = "flushed seed " + std::to_string(seed) + " cut " + std::to_string(cut);
+	try {
+		disk.power_off_after(cut - 1);
+		j::TurnLog log(io, identity, recovered, options);
+		for (unsigned t = 0; t < turns; ++t) {
+			if (t == flush_at) { io.flush_device(); durable = work.acknowledged; }
+			work.in_flight = work.turn(log); log.append(work.in_flight);
+			work.acknowledge(work.in_flight); work.in_flight.clear();
+			log.prepare();
+		}
+	} catch (const std::exception& error) { check(disk.powered_off(), "only the power cut fails the run: " + at + ": " + error.what()); }
+	disk.crash(seed * 7919 + cut, sector_cut);
+	try {
+		j::TurnLog log(io, identity, recovered, options);
+		std::string lost;
+		for (const auto& [group, records] : durable) {
+			const auto found = recovered.groups.find(group);
+			if (recovered.lost.contains(group) || found == recovered.groups.end() || found->second.empty() || found->second.back().sequence < records.back().sequence) {
+				lost += " " + std::to_string(group) + (recovered.lost.contains(group) ? " lost" : " short") + " (durable through " + std::to_string(records.back().sequence) + ")";
+			}
+		}
+		check(lost.empty(), "a plain power cut after a device flush keeps every group what it held at the flush: " + at + ":" + lost);
+		check(!recovered.damaged, "a plain power cut after a device flush reports no damage: " + at);
+		check(work.invented(recovered, false).empty(), "plain mode's power loss keeps of each group a prefix of a state it was in: " + at + work.invented(recovered, false));
+		return !lost.empty() || recovered.damaged;
+	} catch (const std::exception& error) {
+		check(false, at + ": " + error.what());
+		return true;
+	}
+}
+
+// Every cut after the flush, per seed: 60 turns, the device flushed before turn 30.
+void flushed(std::uint64_t seeds, std::uint64_t first) {
+	std::uint64_t points = 0, lost = 0;
+	for (std::uint64_t seed = first; seed < first + seeds; ++seed) {
+		fl::filesystem disk; open_mode(disk, Mode::plain); fl::io io(disk); Workload work(seed); j::TurnRecovery recovered;
+		std::uint64_t flushed_at = 0;
+		{
+			j::TurnLog log(io, identity, recovered, options);
+			for (unsigned t = 0; t < 60; ++t) {
+				if (t == 30) { io.flush_device(); flushed_at = disk.mutations(); }
+				auto b = work.turn(log); log.append(b); work.acknowledge(b); log.prepare();
+			}
+		}
+		for (std::uint64_t cut = flushed_at + 1; cut <= disk.mutations(); ++cut, ++points) { lost += flushed_run(seed, cut, 60, 30); }
+	}
+	std::cout << "block " << options.block_bytes << ", flushed: " << points << " cuts after a device flush, " << lost << " lost a group or reported damage\n";
+}
+
 constexpr std::uint64_t sector = d::sector_bytes;
 // A clean log's written blocks, read from their sectors: each block's header size, and each
 // fragment's data positions [start, end) in its segment with the record it belongs to.
@@ -559,6 +616,17 @@ int main(int argc, char** argv) {
 	// the cut-header probe's sweeps.
 	if (argc > 1 && std::string_view(argv[1]) == "probe") {
 		probe(argc > 2 ? std::stoull(argv[2]) : 24, argc > 3 ? std::stoull(argv[3]) : 40);
+		std::cout << checks << " checks, " << failures << " failures\n";
+		return failures ? 1 : 0;
+	}
+	// turn_log_power_test flushed [SEEDS [FIRST_SEED]]: plain mode, cut after a device flush.
+	if (argc > 1 && std::string_view(argv[1]) == "flushed") {
+		const std::uint64_t seeds = argc > 2 ? std::stoull(argv[2]) : 8, first = argc > 3 ? std::stoull(argv[3]) : 1;
+		const std::pair<std::uint32_t, std::uint64_t> geometries[] = {{512, 8}, {4096, 4}, {2048, 8}, {1024, 8}};
+		for (const auto& [block, blocks] : geometries) {
+			options = j::TurnLogOptions{block * blocks, block, 1, 3, 600};
+			flushed(seeds, first);
+		}
 		std::cout << checks << " checks, " << failures << " failures\n";
 		return failures ? 1 : 0;
 	}
