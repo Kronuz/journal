@@ -127,6 +127,11 @@ public:
 		auto bytes = std::uint64_t(file_header_size) + encode_manifest(Frontier{}).size();
 		return {{bytes, 3}, {bytes, 3}, {}};  // the lock, the data file and the manifest, pending then renamed
 	}
+	// A name an interrupted create leaves (its lock, data file or a pending manifest), which the
+	// next create takes over.
+	static bool create_leftover(std::string_view name) {
+		return name == owner_lock_name || name == data_name(Frontier{}) || hexadecimal_name(name, "manifest.pending-", 32);
+	}
 	static MutationPlan append_footprint(std::size_t payload_bound) {
 		if (payload_bound > std::numeric_limits<std::uint32_t>::max()) { throw std::length_error("journal batch wire bound"); }
 		auto growth = std::uint64_t(batch_header_size) + payload_bound;
@@ -234,9 +239,13 @@ public:
 			// without it holds no store, only an interrupted create's leftovers, which this one takes
 			// over; one with it, even damaged or without its lock, is never created over.
 			owner_->lock = io_.acquire_owner(!io_.entry_footprint(owner_lock_name));
-			if (io_.entry_footprint(manifest_name)) { throw std::system_error(EEXIST, std::generic_category(), "the directory holds a journal"); }
+			std::vector<std::string> leftovers;
+			for (auto cursor = io_.scan_directory(); auto name = cursor->next();) {
+				if (*name == manifest_name) { throw std::system_error(EEXIST, std::generic_category(), "the directory holds a journal"); }
+				if (*name != owner_lock_name && create_leftover(*name)) { leftovers.push_back(std::move(*name)); }
+			}
+			for (const auto& name : leftovers) { io_.remove(name); }
 			frontier_.identity = identity;
-			io_.remove(data_name(frontier_));
 			data_ = io_.create_exclusive(data_name(frontier_));
 			auto header = file_header(frontier_);
 			write_all(*data_, 0, header);

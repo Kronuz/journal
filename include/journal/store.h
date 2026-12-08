@@ -361,11 +361,13 @@ public:
 		}
 		try {
 			// Trusted caller excludes external mutations during bootstrap. Reject
-			// every existing name before the first owned namespace change; the host's
+			// every existing name but an interrupted create's leftovers, which the
+			// create takes over, before the first owned namespace change; the host's
 			// table decides for a shared group.
 			if (!shared()) {
-				auto cursor = io_.scan_directory();
-				if (cursor->next()) { throw std::invalid_argument("bootstrap requires an empty directory"); }
+				for (auto cursor = io_.scan_directory(); auto name = cursor->next();) {
+					if (!Journal::create_leftover(*name)) { throw std::invalid_argument("bootstrap requires an empty directory, or an interrupted create's"); }
+				}
 			}
 			auto result = journal_->create(identity);
 			opened_ = true; inventory_.emplace(io_); return result;
