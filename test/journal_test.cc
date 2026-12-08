@@ -553,11 +553,19 @@ void initialization_failures() {
 			}
 			for (bool keep_visible : {false, true}) {
 				auto crash = model.clone(); crash.power_loss(keep_visible);
-				try { check(replay(crash).empty(), "initialized crash can recover only the zero frontier"); }
-				catch (const std::exception&) { check(true, "incomplete initialization fails closed"); }
-				if (crash.visible.contains("owner.lock")) {
+				// The manifest's rename commits the create: a crash before it leaves no journal, and the
+				// next create takes its leftovers over; one after it leaves the zero frontier, which
+				// recovers and which no create replaces.
+				if (crash.visible.contains("manifest")) {
+					bool zero = false;
+					try { zero = replay(crash).empty(); } catch (const std::exception&) {}
+					check(zero, "an initialized crash recovers the zero frontier");
 					MemoryIO io(crash); Journal journal(io);
-					check(throws([&] { journal.create(identity()); }), "creation cannot erase interrupted initialization");
+					check(throws([&] { journal.create(identity()); }), "creation cannot erase an initialized journal");
+				} else {
+					check(throws([&] { replay(crash); }), "a crash before the manifest leaves no journal to recover");
+					{ MemoryIO io(crash); Journal journal(io); journal.create(identity()); }
+					check(replay(crash).empty(), "creation over an interrupted initialization recovers empty");
 				}
 			}
 		}

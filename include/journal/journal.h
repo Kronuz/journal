@@ -125,7 +125,7 @@ public:
 	// temporary names/bytes; successful settlement credits only removed names.
 	static MutationPlan bootstrap_plan() {
 		auto bytes = std::uint64_t(file_header_size) + encode_manifest(Frontier{}).size();
-		return {{bytes, 4}, {bytes, 3}, {}};
+		return {{bytes, 3}, {bytes, 3}, {}};  // the lock, the data file and the manifest, pending then renamed
 	}
 	static MutationPlan append_footprint(std::size_t payload_bound) {
 		if (payload_bound > std::numeric_limits<std::uint32_t>::max()) { throw std::length_error("journal batch wire bound"); }
@@ -229,17 +229,18 @@ public:
 		unused();
 		if (shared()) { return create_shared(identity, 0, false); }
 		try {
-			owner_->lock = io_.acquire_owner(true);
-			// Reserve the final metadata name exclusively. A damaged existing
-			// store with a missing lock must never be reinitialized over it.
-			auto reservation = io_.create_exclusive(manifest_name);
+			// The manifest's rename is the create's commit point: the name never exists without its
+			// bytes, the data file and the lock ordered ahead of it (record-order.md, O1). A directory
+			// without it holds no store, only an interrupted create's leftovers, which this one takes
+			// over; one with it, even damaged or without its lock, is never created over.
+			owner_->lock = io_.acquire_owner(!io_.entry_footprint(owner_lock_name));
+			if (io_.entry_footprint(manifest_name)) { throw std::system_error(EEXIST, std::generic_category(), "the directory holds a journal"); }
 			frontier_.identity = identity;
+			io_.remove(data_name(frontier_));
 			data_ = io_.create_exclusive(data_name(frontier_));
 			auto header = file_header(frontier_);
 			write_all(*data_, 0, header);
 			detail::sync_file(io_, *data_);
-			// Establish the generation and stable lock before referencing them.
-			io_.sync_directory();
 			publish(frontier_);
 			ready_ = true;
 			return frontier_;
@@ -491,6 +492,7 @@ private:
 		return frontier.version == 1 ? detail::generation_name(frontier.generation) : "generation-" + detail::hexadecimal(frontier.journal_identity);
 	}
 	static constexpr std::string_view manifest_name = "manifest";
+	static constexpr std::string_view owner_lock_name = "owner.lock";
 	static constexpr std::uint64_t manifest_magic = 0x31434d4a5a4e524bull; // KRNZJMC1
 	static constexpr std::uint64_t file_magic = 0x314154444a5a4e4bull;     // KNZJDTA1
 	static constexpr std::uint64_t manifest_v2_magic = 0x32434d4a5a4e524bull; // KRNZJMC2
@@ -543,7 +545,7 @@ private:
 		writable();
 		if (!budget || budget > 4096) { throw std::invalid_argument("invalid reclamation scan budget"); }
 		if (asynchronous && !owner_->io_lifetime) { throw std::logic_error("completion reclamation requires owned IO"); }
-		std::vector<std::string> roots{"owner.lock"};
+		std::vector<std::string> roots{std::string(owner_lock_name)};
 		if (!shared()) { roots.push_back(std::string(manifest_name)); roots.push_back(data_name(frontier_)); }
 		if (frontier_.checkpoint) { roots.push_back(artifact_name(*frontier_.checkpoint)); }
 		for (const auto& artifact : frontier_.dependencies) { roots.push_back(artifact_name(artifact)); }
