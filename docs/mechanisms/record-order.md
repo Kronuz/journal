@@ -124,6 +124,13 @@ acknowledged record fails (a closed group stays closed, a created one with an ac
 holds it); in plain mode a power loss keeps a prefix ([sync-mode](sync-mode.md), "What
 survives"), so any state up to the step in flight's passes.
 
+What a new group (`layout_new`, `transition`) may recover, per mode:
+
+| Mode | Before its batch returned | After its batch returned |
+|---|---|---|
+| full | absent, created and empty, or with its batch | with its batch |
+| plain | absent, created and empty, or with its batch | the same: a macOS power cut promises no acknowledged batch |
+
 | Case | Rows | The operation |
 |---|---|---|
 | `layout_new` | T1 | a new host, then a group's first batch |
