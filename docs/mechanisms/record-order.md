@@ -154,3 +154,43 @@ What a new group (`layout_new`, `transition`) may recover, per mode:
 | `owned_append` | O1 | an owned journal's append |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |
+
+## Cost
+
+Each table commit orders its files' sync and the directory after its renames, and ends with a
+directory sync. In plain mode an ordering point is `F_BARRIERFSYNC`, which reaches the drive's
+cache; in full mode it is `F_FULLFSYNC`.
+
+`journal_record_order_bench DIR full|plain [N]` times, per group on `PosixIO`: a create with its
+first batch, a checkpoint (two 4 KiB artifacts and its publication), a second checkpoint's
+reclaim of the first one's artifacts, and the close. On this macOS host (APFS), strict runs of 50
+groups each, before (journal:22530b0, main plus the bench) and after (journal:8ffd0ea), each
+median in ms (p90 in the job's log), runs interleaved under one boot (the host rebooted at
+21:55):
+
+| Operation, plain | Before: runs 3, 4 (`80230a`, `c48f0c`) | After: runs 1-4 (`0daa62`, `e3f3d0`, `090404`, `bda578`) | Median change |
+|---|---|---|---|
+| create | 0.572, 0.445 | 1.432, 1.661, 1.362, 1.447 | +0.93 ms, 2.8 times |
+| checkpoint | 0.820, 0.678 | 1.335, 1.243, 1.208, 1.137 | +0.48 ms, 1.6 times |
+| reclaim | 0.550, 0.551 | 0.928, 1.037, 0.999, 0.952 | +0.43 ms, 1.8 times |
+| close | 0.408, 0.382 | 1.401, 1.370, 1.345, 1.389 | +0.98 ms, 3.5 times |
+
+The change is the mean of the before medians against the median of the after medians. The runs
+within a column differ by 0.3 ms or less; no after run reaches any before run. The two plain
+before runs of 15:09 (close 0.435 and 0.467 ms, checkpoint 0.758 and 0.834 ms) ran before the
+reboot and are not comparable with the post-reboot runs; they agree within 0.1 ms with the
+post-reboot before runs.
+
+| Operation, full | Before: one run (`1847a1`) | After: one run (`d4e046`) |
+|---|---|---|
+| create | 82.9 ms | 82.1 ms |
+| checkpoint | 104.8 ms | 104.0 ms |
+| reclaim | 21.2 ms | 21.2 ms |
+| close | 41.8 ms | 41.9 ms |
+
+In full mode the medians do not move: the changes are under 1 ms against p90 spreads of 20 ms or
+more, from one run each, so the measurement shows no difference and cannot show a small one.
+
+In plain mode a close takes about 1 ms more, about 3.5 times as long, the added directory sync
+and ordering points of its one table commit. A close and a checkpoint are not on a write path. Linux is
+not measured.

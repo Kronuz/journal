@@ -6,6 +6,30 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-08
+
+### Changed
+
+- No power cut in any flush mode leaves a journal record naming a missing or torn file
+  ([docs/mechanisms/record-order.md](docs/mechanisms/record-order.md)). In plain mode on macOS a
+  sync only pushes into the drive's cache, so a cut could keep a record and drop what it names: an
+  unordered table commit's rename over its torn bytes (a close, a staged close, a park, a create
+  or reopen, a serial block, a stored bound, a lost mark: every group of the slot read `lost`),
+  the layout's rename over its bytes or ahead of a re-partition's new logs, a checkpoint record
+  ahead of its artifacts, a segment release or an artifact reclaim ahead of the record that
+  superseded what it removes, and an owned manifest's rename ahead of its bytes or files. After a
+  process kill, in either mode, the open removed a delete's artifacts before the delete's rename
+  was durable, and wrote its open record before the previous process's last segment was durable.
+  Now every table commit and the layout's replacement are ordered and end with a directory sync
+  (`Host::Order` goes), a checkpoint record's turn is ordered before its write (`turn_order`, in
+  place of `TurnDriver::stage`'s flush flag), every segment release and a reclaim's first removal
+  follow an ordering point, an owned journal's create is committed by its first manifest's rename
+  and takes an interrupted create's leftovers over, and `Host::open` begins with an ordering
+  point. On macOS APFS a plain-mode close takes 1.38 ms (median) where it took 0.40 ms, a
+  checkpoint 1.23 ms where it took 0.75 ms, a create 1.44 ms where it took 0.51 ms; full mode is
+  within noise ([docs/mechanisms/record-order.md](docs/mechanisms/record-order.md#cost)).
+  `record_order_test` cuts every mutation of each operation, in both modes.
+
 ## 2026-12-07
 
 ### Changed
