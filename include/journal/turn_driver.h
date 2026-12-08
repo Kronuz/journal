@@ -54,7 +54,10 @@ class TurnDriver;
 // artifacts, docs/mechanisms/record-order.md L3); or a device flush before it and after its
 // barrier, so in every flush mode what precedes the turn is durable before it, and the turn
 // before any later one and before its operations complete (a founding's first publication).
+// A checkpoint record's turn is at least ordered, staged or sealed: the record supersedes the
+// ones before it, so the files it names precede it (record-order.md, L3 and L8).
 enum class TurnOrder : std::uint8_t { none, ordered, flushed };
+inline TurnOrder turn_order(const TurnRecord& record) noexcept { return record.kind == TurnRecordKind::Checkpoint ? TurnOrder::ordered : TurnOrder::none; }
 
 // A durable() wait whose group closed (TurnDriver::forget) before its record was durable: the
 // record is never written, so it is never acknowledged.
@@ -518,7 +521,7 @@ private:
 		for (std::size_t i = take; i < records.size(); ++i) { pending_[i].record = std::move(records[i]); }
 		records.resize(take);
 		auto order = TurnOrder::none;
-		for (std::size_t i = 0; i < take; ++i) { order = std::max(order, pending_[i].order); }
+		for (std::size_t i = 0; i < take; ++i) { order = std::max({order, pending_[i].order, turn_order(records[i])}); }
 		const bool flush = order == TurnOrder::flushed;
 		try {
 			if (before_turn_) { before_turn_(); }

@@ -361,9 +361,8 @@ public:
 		if (!shared() || !turn_record_) { throw std::logic_error("no turn record staged"); }
 		auto record = std::move(*turn_record_); turn_record_.reset();
 		// A founding's publication, its first record, flushes the device around its turn; any other
-		// publication orders its artifacts ahead of its record (docs/mechanisms/record-order.md, L3).
-		const auto order = founding_ ? TurnOrder::flushed : record.kind == TurnRecordKind::Checkpoint ? TurnOrder::ordered : TurnOrder::none;
-		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, order);
+		// publication's turn orders its artifacts ahead of it, as every checkpoint record's does (L3).
+		const auto sequence = turns_->stage(std::move(record), std::move(operation), token, founding_ ? TurnOrder::flushed : TurnOrder::none);
 		founded_ = std::exchange(founding_, false);  // only a checkpoint is staged while founding: the group's first record
 		return sequence;
 	}
