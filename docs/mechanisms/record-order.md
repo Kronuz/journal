@@ -28,6 +28,8 @@ one durable:
    bytes the dead process never made durable; it acts on them (removes what they supersede, or
    writes a record naming them) only after an ordering point that covers them: an ordering point
    orders only what was synced and the files it is given (`IO::order_files_and_directory`).
+   The same ordering points make what the open read durable before a recovered group serves it
+   ([recovery-sync](recovery-sync.md)).
 4. **A directory sync before an acknowledgement.** An ordering point promises order, not
    durability; an operation that returns durable (a close, a park, a layout) ends with
    `sync_directory()`, which makes everything ordered before it durable.

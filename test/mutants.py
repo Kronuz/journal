@@ -246,6 +246,16 @@ MUTANTS = {
     "park-on-failed-loop": ("include/journal/host.h",
         "\t\tif (turns.failed()) { return 0; }", "",
         "journal_store_found_test", ["failed_loop"]),
+    # Recovery sync (docs/mechanisms/recovery-sync.md): the killed process's last turn served
+    # without its segment's ordering point (L7); a power cut then drops a served record.
+    "served-turn-unordered": ("include/journal/turn_log.h",
+        "\t\tif (newest_segment_) { File* files[1]{&reader(*newest_segment_)}; io_.order_files_and_directory(files); }\n", "",
+        "journal_record_order_test", ["served_append", "full"]),
+    # The owned recover serves the manifest a dead process renamed without its directory sync (O3).
+    "served-manifest-unsealed": ("include/journal/journal.h",
+        "\t\t\t// barrier never ran. Seal that selected namespace before using it.\n\t\t\tio_.sync_directory();\n",
+        "\t\t\t// barrier never ran. Seal that selected namespace before using it.\n",
+        "journal_record_order_test", ["served_owned", "full"]),
 }
 
 def main():

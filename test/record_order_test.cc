@@ -133,7 +133,7 @@ std::vector<std::uint64_t> slot_mates(std::size_t count) {
 	for (std::uint64_t id = 2; ids.size() < count; ++id) { if (hd::slot(id) == hd::slot(1)) { ids.push_back(id); } }
 	return ids;
 }
-const auto ids = slot_mates(6);
+const auto ids = slot_mates(7);
 const std::uint64_t a = ids[0], b = ids[1], c = ids[2], d = ids[3], n = ids[4];
 
 // The crash draws: eight seeds tearing at sectors; the crash that keeps nothing unflushed and the
@@ -393,6 +393,80 @@ void killed(bool plain, bool reclaim) {
 void killed_checkpoint(bool plain) { killed(plain, false); }
 void killed_reclaim(bool plain) { killed(plain, true); }
 
+// Kill then power (docs/mechanisms/recovery-sync.md): `op` killed after each of its mutations
+// (the process dies, every byte stays, synced or not), then a restart that recovers and serves
+// (`serve`, each group's state), in plain mode with the consumer's device flush after it, then a
+// power cut under every draw: the next restart serves each group as the first did.
+const State unserved{"(unserved)", {}};  // the restart could not recover the group
+using Served = std::map<std::uint64_t, State>;
+using Serve = std::function<Served(fl::filesystem&)>;
+void served(bool plain, const std::string& name, const fl::filesystem& base, const Act& op, const Serve& serve) {
+	std::uint64_t total = 0;
+	{ auto disk = base.snapshot(); const auto start = disk.mutations(); op(disk); total = disk.mutations() - start; }
+	check(total > 0, "the operation writes: " + name);
+	std::string failing;
+	for (std::uint64_t kill = 0; kill <= total; ++kill) {
+		auto dead = base.snapshot();
+		dead.power_off_after(kill);
+		try { op(dead); } catch (const std::exception&) {}
+		dead.power_on();
+		const auto before = failures;
+		for (std::size_t draw = 0; draw < draws; ++draw) {
+			auto disk = dead.snapshot();
+			const auto at = name + ", " + mode_name(plain) + ", killed at " + std::to_string(kill) + " of " + std::to_string(total) + ", draw " + std::to_string(draw);
+			Served first;
+			try { first = serve(disk); if (plain) { fl::io(disk).flush_device(); } }
+			catch (const std::exception& error) { check(false, std::string("the restart serves: ") + error.what() + ": " + at); continue; }
+			disk.power_off_after(0);  // the first restart ends with the cut
+			crash_with(disk, kill * 7919 + draw, draw);
+			Served again;
+			try { again = serve(disk); } catch (const std::exception& error) { check(false, std::string("the reopen threw ") + error.what() + ": " + at); continue; }
+			for (const auto& [id, state] : first) {
+				if (state == unserved) { continue; }
+				check(again[id] == state, "group " + std::to_string(id) + " keeps what the restart served, " + show(state) + ", not " + show(again[id]) + ": " + at);
+			}
+		}
+		if (failures != before) { failing += " " + std::to_string(kill); }
+	}
+	std::cout << name << ", " << mode_name(plain) << ": " << total << " mutations, " << (total + 1) * draws << " kills then cuts; failing kills:" << (failing.empty() ? " none" : failing) << '\n';
+}
+// A host's restart serves each of `groups` it holds: absent when none or lost.
+Serve host_serve(std::vector<std::uint64_t> groups) {
+	return [groups](fl::filesystem& disk) {
+		Served out; Node node(disk);
+		for (auto id : groups) {
+			const auto status = node.host->status(id);
+			if (status == j::GroupStatus::none || status == j::GroupStatus::lost) { out[id] = absent; continue; }
+			try { node[id].open(); out[id] = node[id].recovered; } catch (const j::Corruption&) { out[id] = unserved; }
+		}
+		return out;
+	};
+}
+// The restart serves a checkpoint the kill left: b's artifacts and its publication's turn.
+void served_checkpoint(bool plain) {
+	served(plain, "served_checkpoint", host_base(plain), [](fl::filesystem& disk) { Node node(disk); node[b].checkpoint("b-new"); }, host_serve({a, b, c}));
+}
+// The restart serves batches the kill left: a new group's create and batch, then b's batch.
+void served_append(bool plain) {
+	served(plain, "served_append", host_base(plain), [](fl::filesystem& disk) { Node node(disk); node[n].append("n-1"); node[b].append("b-2"); }, host_serve({a, b, c, n}));
+}
+// The restart serves a close the kill left in the table.
+void served_close(bool plain) {
+	served(plain, "served_close", host_base(plain), [](fl::filesystem& disk) { Node node(disk); node[a].close(); }, host_serve({a, b, c}));
+}
+// The restart serves a found the kill left: f's table commits and its first publication.
+const std::uint64_t f = ids[6];
+void served_found(bool plain) {
+	served(plain, "served_found", host_base(plain), [](fl::filesystem& disk) {
+		Node node(disk);
+		auto& group = node[f];
+		group.store = std::make_unique<j::Store>(*node.host, f, limits);
+		group.store->found(identity(f), 7); group.commit();
+		while (!group.store->inventory_step(64).complete) {}
+		write_checkpoint(*group.store, "f-state", [&] { group.commit(); });
+	}, host_serve({a, b, c, f}));
+}
+
 // L8 (the review's R2): a caller's checkpoint record naming a file it wrote and synced in another
 // directory of the disk (strata's index checkpoint), sealed or staged with the default order.
 const std::uint64_t s = ids[5];
@@ -560,6 +634,12 @@ void owned_reclaim(bool plain) {
 		check(x.reclaim() > 0, "the reclaim removes the old generation and artifacts"); ++acked;
 	}, owned_verify(plain, {x_state, State{"x-new", {}}, State{"x-new", {}}}));
 }
+// Kill then power on the owned journal: an append, a checkpoint and its reclaim killed, then the
+// restart's recover served.
+void served_owned(bool plain) {
+	served(plain, "served_owned", owned_base(plain), [](fl::filesystem& disk) { Owned x(disk, false); x.append("x-3"); x.checkpoint("x-new"); x.reclaim(); },
+		[](fl::filesystem& disk) { return Served{{0, Owned(disk, false).recovered}}; });
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -567,7 +647,8 @@ int main(int argc, char** argv) {
 	const std::vector<std::pair<std::string, void (*)(bool)>> cases{
 		{"layout_new", layout_new}, {"layout_repartition", layout_repartition}, {"close", close_now}, {"commit_closes", commit_closes}, {"park", park},
 		{"transition", transition}, {"block", block}, {"bounds", bounds}, {"lose", lose}, {"open_killed", open_killed}, {"killed_checkpoint", killed_checkpoint},
-		{"killed_reclaim", killed_reclaim}, {"checkpoint", checkpoint}, {"sealed", sealed}, {"staged", staged}, {"segment", segment}, {"reclaim", reclaim},
+		{"killed_reclaim", killed_reclaim}, {"served_checkpoint", served_checkpoint}, {"served_append", served_append}, {"served_close", served_close},
+		{"served_found", served_found}, {"served_owned", served_owned}, {"checkpoint", checkpoint}, {"sealed", sealed}, {"staged", staged}, {"segment", segment}, {"reclaim", reclaim},
 		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }

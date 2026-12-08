@@ -73,7 +73,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# case in plain and in full flush mode.
 	add_executable(journal_record_order_test test/record_order_test.cc)
 	target_link_libraries(journal_record_order_test PRIVATE journal::journal faultlab::faultlab)
-	foreach(c layout_new layout_repartition close commit_closes park transition block bounds lose open_killed killed_checkpoint killed_reclaim checkpoint sealed staged segment reclaim owned_create owned_append owned_checkpoint owned_reclaim)
+	foreach(c layout_new layout_repartition close commit_closes park transition block bounds lose open_killed killed_checkpoint killed_reclaim served_checkpoint served_append served_close served_found served_owned checkpoint sealed staged segment reclaim owned_create owned_append owned_checkpoint owned_reclaim)
 		foreach(m plain full)
 			add_test(NAME journal_record_order_${c}_${m} COMMAND journal_record_order_test ${c} ${m})
 			set_tests_properties(journal_record_order_${c}_${m} PROPERTIES TIMEOUT 600)
