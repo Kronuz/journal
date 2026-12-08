@@ -208,7 +208,9 @@ bool flushed_run(std::uint64_t seed, std::uint64_t cut, unsigned turns, unsigned
 			log.prepare();
 		}
 	} catch (const std::exception& error) { check(disk.powered_off(), "only the power cut fails the run: " + at + ": " + error.what()); }
+	auto names = "; before crash" + listing(disk);
 	disk.crash(seed * 7919 + cut, sector_cut);
+	names += "; after" + listing(disk);
 	try {
 		j::TurnLog log(io, identity, recovered, options);
 		std::string lost;
@@ -218,8 +220,8 @@ bool flushed_run(std::uint64_t seed, std::uint64_t cut, unsigned turns, unsigned
 				lost += " " + std::to_string(group) + (recovered.lost.contains(group) ? " lost" : " short") + " (durable through " + std::to_string(records.back().sequence) + ")";
 			}
 		}
-		check(lost.empty(), "a plain power cut after a device flush keeps every group what it held at the flush: " + at + ":" + lost);
-		check(!recovered.damaged, "a plain power cut after a device flush reports no damage: " + at);
+		check(lost.empty(), "a plain power cut after a device flush keeps every group what it held at the flush: " + at + ":" + lost + names);
+		check(!recovered.damaged, "a plain power cut after a device flush reports no damage: " + at + names);
 		check(work.invented(recovered, false).empty(), "plain mode's power loss keeps of each group a prefix of a state it was in: " + at + work.invented(recovered, false));
 		return !lost.empty() || recovered.damaged;
 	} catch (const std::exception& error) {
@@ -619,11 +621,13 @@ int main(int argc, char** argv) {
 		std::cout << checks << " checks, " << failures << " failures\n";
 		return failures ? 1 : 0;
 	}
-	// turn_log_power_test flushed [SEEDS [FIRST_SEED]]: plain mode, cut after a device flush.
+	// turn_log_power_test flushed [SEEDS [FIRST_SEED [BLOCK_BYTES]]]: plain mode, cut after a device flush.
 	if (argc > 1 && std::string_view(argv[1]) == "flushed") {
 		const std::uint64_t seeds = argc > 2 ? std::stoull(argv[2]) : 8, first = argc > 3 ? std::stoull(argv[3]) : 1;
+		const std::uint32_t only = argc > 4 ? static_cast<std::uint32_t>(std::stoul(argv[4])) : 0;
 		const std::pair<std::uint32_t, std::uint64_t> geometries[] = {{512, 8}, {4096, 4}, {2048, 8}, {1024, 8}};
 		for (const auto& [block, blocks] : geometries) {
+			if (only && block != only) { continue; }
 			options = j::TurnLogOptions{block * blocks, block, 1, 3, 600};
 			flushed(seeds, first);
 		}
