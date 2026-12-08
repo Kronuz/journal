@@ -22,9 +22,10 @@
 
 // The record order (docs/mechanisms/record-order.md): one power-cut sweep per row the table marks
 // unsafe. Each runs an operation on a settled disk, cuts the power after each of its mutations
-// under twelve crash draws, reopens, and checks by value: every group recovers a state it held
-// (every acknowledged record, the operation's effect whole or absent), and no record names a
-// missing or torn file. `record_order_test [case [plain|full]]`; with no mode, both.
+// under twelve crash draws, reopens, and checks by value: every group recovers a state it held,
+// in full mode every record an operation step acknowledged (a step that returned before the cut),
+// the step in flight whole or absent, and no record names a missing or torn file.
+// `record_order_test [case [plain|full]]`; with no mode, both.
 #include "faultlab/faultfs.h"
 #include "journal/store.h"
 #include <algorithm>
@@ -64,6 +65,7 @@ struct State {
 	std::string bundle; std::vector<std::string> batches;
 	bool operator==(const State&) const = default;
 };
+const State absent{"(absent)", {}};  // the group, or the owned journal, does not exist
 std::string show(const State& state) {
 	std::string text = "{" + state.bundle + ":";
 	for (const auto& batch : state.batches) { text += " " + batch; }
@@ -159,13 +161,23 @@ fl::filesystem settled_disk(bool plain) {
 // many cuts it made.
 using Act = std::function<void(fl::filesystem&)>;
 using Verify = std::function<void(fl::filesystem&, const std::string&)>;
+// How many of the act's steps returned before the cut: each acknowledges what it made durable.
+// The act counts them (++acked after each step); the sweep resets it before each run.
+std::size_t acked = 0;
+// What a group may hold after `acked` steps returned, `steps[k]` its state after k of them: in
+// full mode the acknowledged state or the step in flight's; in plain any up to the step in
+// flight's, since a power loss keeps only a prefix (docs/mechanisms/sync-mode.md, "What survives").
+std::vector<State> held(bool plain, const std::vector<State>& steps) {
+	const auto last = std::min(acked + 1, steps.size() - 1), first = plain ? 0 : std::min(acked, last);
+	return {steps.begin() + static_cast<std::ptrdiff_t>(first), steps.begin() + static_cast<std::ptrdiff_t>(last) + 1};
+}
 std::uint64_t sweep(const std::string& name, const fl::filesystem& base, const Act& prepare, const Act& act, const Verify& verify) {
 	std::uint64_t total = 0;
 	{
 		auto disk = base.snapshot();
 		prepare(disk);
 		const auto start = disk.mutations();
-		act(disk);
+		acked = 0; act(disk);
 		total = disk.mutations() - start;
 	}
 	check(total > 0, "the operation writes: " + name);
@@ -176,6 +188,7 @@ std::uint64_t sweep(const std::string& name, const fl::filesystem& base, const A
 			auto disk = base.snapshot();
 			prepare(disk);
 			disk.power_off_after(cut);
+			acked = 0;
 			try { act(disk); } catch (const std::exception&) {}
 			crash_with(disk, cut * 7919 + draw, draw);
 			const auto at = name + ", cut " + std::to_string(cut) + " of " + std::to_string(total) + ", draw " + std::to_string(draw);
@@ -187,11 +200,12 @@ std::uint64_t sweep(const std::string& name, const fl::filesystem& base, const A
 	return total;
 }
 
-// Group `id` recovers one of `allowed`, so its every record and every file its records name read
-// back; with `none` it may also be absent.
-void expect(Node& node, std::uint64_t id, const std::vector<State>& allowed, const std::string& at, bool none = false) {
+// Group `id` recovers one of `allowed` (`absent` among them if it may not exist), so its every
+// record and every file its records name read back.
+void expect(Node& node, std::uint64_t id, const std::vector<State>& allowed, const std::string& at) {
 	const auto status = node.host->status(id);
-	if (status == j::GroupStatus::none) { check(none, "group " + std::to_string(id) + " is not absent: " + at); return; }
+	const bool may_be_absent = std::find(allowed.begin(), allowed.end(), absent) != allowed.end();
+	if (status == j::GroupStatus::none) { check(may_be_absent, "group " + std::to_string(id) + " is not absent: " + at); return; }
 	check(status != j::GroupStatus::lost && status != j::GroupStatus::bounded, "group " + std::to_string(id) + " is not lost (" + std::to_string(static_cast<int>(status)) + "): " + at);
 	State state;
 	try { node[id].open(); state = node[id].recovered; } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
@@ -201,7 +215,7 @@ void expect(Node& node, std::uint64_t id, const std::vector<State>& allowed, con
 // The host's base: a ready to close (its last record a checkpoint), b open with a batch after
 // its checkpoint, c closed, all in one shard; the device flushed, so a cut loses only what the
 // operation writes.
-const State a_state{"a-state", {}}, b_state{"b-state", {"b-1"}}, c_state{"c-state", {}};
+const State a_state{"a-state", {}}, b_state{"b-state", {"b-1"}}, c_state{"c-state", {}}, b_new{"b-new", {}};
 fl::filesystem host_base(bool plain) {
 	auto disk = settled_disk(plain);
 	{
@@ -219,35 +233,43 @@ void expect_mates(Node& node, const std::string& at, std::uint64_t except = 0) {
 	if (except != c) { expect(node, c, {c_state}, at); }
 }
 const Act nothing = [](fl::filesystem&) {};
+// The mates whole, and in full mode a closed when the act acknowledged its close (step `closing`).
+Verify closed_a(bool plain, std::size_t closing) {
+	return [plain, closing](fl::filesystem& disk, const std::string& at) {
+		Node node(disk);
+		if (!plain && acked >= closing) { check(node.host->status(a) == j::GroupStatus::closed, "a's acknowledged close is durable: " + at); }
+		expect_mates(node, at);
+	};
+}
 
 // T3: a close's table commit.
 void close_now(bool plain) {
-	sweep("close, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[a].close(); },
-		[](fl::filesystem& disk, const std::string& at) { Node node(disk); expect_mates(node, at); });
+	sweep("close, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[a].close(); ++acked; }, closed_a(plain, 1));
 }
 // T4: the staged closes' commit.
 void commit_closes(bool plain) {
 	sweep("commit_closes, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) {
-		Node node(disk); node[a].close(j::Close::deferred);
-		check(node.host->commit_closes() == 1, "commit_closes closes a");
-	}, [](fl::filesystem& disk, const std::string& at) { Node node(disk); expect_mates(node, at); });
+		Node node(disk); node[a].close(j::Close::deferred); ++acked;
+		check(node.host->commit_closes() == 1, "commit_closes closes a"); ++acked;
+	}, closed_a(plain, 2));
 }
 // T5: the park's commit of an idle group.
 void park(bool plain) {
 	sweep("park, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) {
 		Node node(disk); node[a].open(); node[a].store.reset();
-		check(node.host->park(0) >= 1, "the park closes a");
-	}, [](fl::filesystem& disk, const std::string& at) { Node node(disk); expect_mates(node, at); });
+		check(node.host->park(0) >= 1, "the park closes a"); ++acked;
+	}, closed_a(plain, 1));
 }
 // T6: a create's and a reopen's commits, before the turn with each group's first record. A new
-// group may recover created and empty: its create is a record of its own, its batch unacknowledged.
+// group recovers created and empty only while its batch is unacknowledged (or in plain mode).
 void transition(bool plain) {
 	sweep("transition, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) {
-		Node node(disk); node[n].append("n-1"); node[c].append("c-1");
-	}, [](fl::filesystem& disk, const std::string& at) {
+		Node node(disk); node[n].open(); ++acked; node[n].append("n-1"); ++acked; node[c].open(); ++acked; node[c].append("c-1"); ++acked;
+	}, [plain](fl::filesystem& disk, const std::string& at) {
 		Node node(disk);
-		expect(node, n, {State{}, State{"", {"n-1"}}}, at, true);
-		expect(node, c, {c_state, State{"c-state", {"c-1"}}}, at);
+		const State n_1{"", {"n-1"}}, c_1{"c-state", {"c-1"}};
+		expect(node, n, held(plain, {absent, State{}, n_1, n_1, n_1}), at);
+		expect(node, c, held(plain, {c_state, c_state, c_state, c_state, c_1}), at);
 		expect_mates(node, at, c);
 	});
 }
@@ -257,30 +279,30 @@ void block(bool plain) {
 	auto base = host_base(plain);
 	{ Node node(base); node[d].append("d-1"); }
 	fl::io(base).flush_device();
-	sweep("block, " + mode_name(plain), base, nothing, [](fl::filesystem& disk) { Node node(disk); node[d].checkpoint("d-state"); },
-		[](fl::filesystem& disk, const std::string& at) {
+	sweep("block, " + mode_name(plain), base, nothing, [](fl::filesystem& disk) { Node node(disk); node[d].checkpoint("d-state"); ++acked; },
+		[plain](fl::filesystem& disk, const std::string& at) {
 			Node node(disk);
-			expect(node, d, {State{"", {"d-1"}}, State{"d-state", {}}}, at);
+			expect(node, d, held(plain, {State{"", {"d-1"}}, State{"d-state", {}}}), at);
 			expect_mates(node, at);
 		});
 }
 // L3: a checkpoint record after its artifacts.
 void checkpoint(bool plain) {
-	sweep("checkpoint, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[b].checkpoint("b-new"); },
-		[](fl::filesystem& disk, const std::string& at) {
+	sweep("checkpoint, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[b].checkpoint("b-new"); ++acked; },
+		[plain](fl::filesystem& disk, const std::string& at) {
 			Node node(disk);
-			expect(node, b, {b_state, State{"b-new", {}}}, at);
+			expect(node, b, held(plain, {b_state, b_new}), at);
 			expect_mates(node, at, b);
 		});
 }
 // L6: a checkpoint, then the reclaim of the artifacts it superseded.
 void reclaim(bool plain) {
 	sweep("reclaim, " + mode_name(plain), host_base(plain), nothing, [](fl::filesystem& disk) {
-		Node node(disk); node[b].checkpoint("b-new");
-		check(node[b].reclaim() > 0, "the reclaim removes the old checkpoint's artifacts");
-	}, [](fl::filesystem& disk, const std::string& at) {
+		Node node(disk); node[b].checkpoint("b-new"); ++acked;
+		check(node[b].reclaim() > 0, "the reclaim removes the old checkpoint's artifacts"); ++acked;
+	}, [plain](fl::filesystem& disk, const std::string& at) {
 		Node node(disk);
-		expect(node, b, {b_state, State{"b-new", {}}}, at);
+		expect(node, b, held(plain, {b_state, b_new, b_new}), at);
 		expect_mates(node, at, b);
 	});
 }
@@ -299,14 +321,14 @@ void segment(bool plain) {
 		Node node(disk);
 		const auto released = [&] { const auto& stats = node.host->driver(0).log().stats(); return stats.segments_recycled + stats.segments_removed; };
 		const auto start = released();
-		node[a].checkpoint("s-new");
+		node[a].checkpoint("s-new"); ++acked;
 		check(released() > start, "the checkpoint's turn releases a segment");
-	}, [before](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, {before, State{"s-new", {}}}, at); });
+	}, [plain, before](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, held(plain, {before, State{"s-new", {}}}), at); });
 }
 // T1: a new host's layout, then its first group (absent, created and empty, or with its batch).
 void layout_new(bool plain) {
-	sweep("layout_new, " + mode_name(plain), settled_disk(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[a].append("a-1"); },
-		[](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, {State{}, State{"", {"a-1"}}}, at, true); });
+	sweep("layout_new, " + mode_name(plain), settled_disk(plain), nothing, [](fl::filesystem& disk) { Node node(disk); node[a].open(); ++acked; node[a].append("a-1"); ++acked; },
+		[plain](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, a, held(plain, {absent, State{}, State{"", {"a-1"}}}), at); });
 }
 // T2: a re-partition from one loop to two.
 void layout_repartition(bool plain) {
@@ -345,6 +367,72 @@ void open_killed(bool plain) {
 			});
 	}
 }
+// L7 (the review's R1): b's checkpoint killed after each of its mutations (the drive keeps every
+// byte the process wrote, its last turn maybe unsynced), then the open that recovers b, and
+// reclaims with `reclaim`, cut after each of its own: the host opens, b holds b-state or b-new
+// (b-new in full mode once the checkpoint returned) with its files, its mates intact.
+void killed(bool plain, bool reclaim) {
+	const auto base = host_base(plain);
+	std::uint64_t total = 0;
+	{
+		auto disk = base.snapshot();
+		Node node(disk); node[b].open();
+		const auto start = disk.mutations(); node[b].checkpoint("b-new"); total = disk.mutations() - start;
+	}
+	const std::string name = reclaim ? "killed_reclaim" : "killed_checkpoint";
+	for (std::uint64_t kill = 0; kill <= total; ++kill) {
+		auto dead = base.snapshot();
+		{ Node node(dead); node[b].open(); dead.power_off_after(kill); try { node[b].checkpoint("b-new"); } catch (const std::exception&) {} }
+		dead.power_on();
+		const auto allowed = !plain && kill == total ? std::vector<State>{b_new} : std::vector<State>{b_state, b_new};
+		sweep(name + " at " + std::to_string(kill) + ", " + mode_name(plain), dead, nothing,
+			[reclaim](fl::filesystem& disk) { Node node(disk); node[b].open(); if (reclaim) { node[b].reclaim(); } },
+			[allowed](fl::filesystem& disk, const std::string& at) { Node node(disk); expect(node, b, allowed, at); expect_mates(node, at, b); });
+	}
+}
+void killed_checkpoint(bool plain) { killed(plain, false); }
+void killed_reclaim(bool plain) { killed(plain, true); }
+
+// L8 (the review's R2): a caller's checkpoint record naming a file it wrote and synced in another
+// directory of the disk (strata's index checkpoint), sealed or staged with the default order.
+const std::uint64_t s = ids[5];
+void checkpoint_naming(j::Host& host, fl::filesystem& disk, bool sealed, std::uint64_t sequence) {
+	const auto name = "f-" + std::to_string(sequence);
+	{
+		auto io = directory(disk, "idx");
+		auto file = io->create_exclusive(name);
+		j::detail::write_all(*file, 0, std::string(4096, static_cast<char>('0' + sequence)));
+		file->sync(); io->sync_directory();
+	}
+	auto& turns = host.driver_of(s);
+	const j::TurnRecord record{s, sequence, j::TurnRecordKind::Checkpoint, name, sequence - 1};
+	if (sealed) {
+		bool once = true;
+		turns.seal(s, [&](std::uint64_t, bool) -> std::optional<j::TurnRecord> { if (!once) { return std::nullopt; } once = false; return record; });
+		turns.wake(); turns.commit(); turns.unseal(s, nullptr);
+	} else { turns.stage(record); turns.commit(); }
+}
+void caller_checkpoint(bool plain, bool sealed) {
+	auto base = settled_disk(plain);
+	{ Node node(base); node.host->create_group(s); checkpoint_naming(*node.host, base, sealed, 1); }
+	fl::io(base).flush_device();
+	sweep(std::string(sealed ? "sealed" : "staged") + ", " + mode_name(plain), base, nothing,
+		[sealed](fl::filesystem& disk) { Node node(disk); node.host->driver_of(s).release(s); checkpoint_naming(*node.host, disk, sealed, 2); ++acked; },
+		[plain](fl::filesystem& disk, const std::string& at) {
+			Node node(disk);
+			const auto& turns = node.host->driver_of(s);
+			const auto& records = turns.records(s);
+			if (turns.lost(s) || records.empty()) { check(false, "s holds its checkpoint record: " + at); return; }
+			const auto& name = records.front().payload;
+			const auto allowed = held(plain, {State{"f-1", {}}, State{"f-2", {}}});
+			check(std::find(allowed.begin(), allowed.end(), State{name, {}}) != allowed.end(), "s holds a checkpoint it acknowledged or the one in flight: " + name + ", " + at);
+			const auto names = disk.list("idx");
+			const bool present = std::find(names.begin(), names.end(), name) != names.end();
+			check(present && std::string(disk.view("idx/" + name)) == std::string(4096, name.back()), "s's checkpoint names a whole " + name + ": " + at);
+		});
+}
+void sealed(bool plain) { caller_checkpoint(plain, true); }
+void staged(bool plain) { caller_checkpoint(plain, false); }
 
 // The turn log's segment data bytes (each sector's first 504), and where `bytes` start in them.
 std::pair<std::string, std::uint64_t> find(fl::filesystem& disk, const std::string& bytes) {
@@ -393,11 +481,11 @@ void lose(bool plain) {
 		Node node(disk);
 		check(!node.files(d).empty(), "d has artifacts");
 		try { node[d].open(); check(false, "a bounded group's recover loses it"); } catch (const j::Corruption&) {}
-		check(node.host->status(d) == j::GroupStatus::lost && node.files(d).empty(), "d is lost with its artifacts");
-	}, [](fl::filesystem& disk, const std::string& at) {
+		check(node.host->status(d) == j::GroupStatus::lost && node.files(d).empty(), "d is lost with its artifacts"); ++acked;
+	}, [plain](fl::filesystem& disk, const std::string& at) {
 		Node node(disk);
 		const auto status = node.host->status(d);
-		check(status == j::GroupStatus::lost || status == j::GroupStatus::bounded, "d is lost or bounded: " + at);
+		check(status == j::GroupStatus::lost || (status == j::GroupStatus::bounded && (plain || !acked)), "d is lost, or bounded until its loss returned: " + at);
 		if (status == j::GroupStatus::lost) { check(node.files(d).empty(), "a lost d's artifacts are gone once the host opens: " + at); }
 		expect_mates(node, at);
 	});
@@ -431,29 +519,46 @@ fl::filesystem owned_base(bool plain) {
 	fl::io(disk).flush_device();
 	return disk;
 }
-Verify owned_verify(std::vector<State> allowed) {
-	return [allowed](fl::filesystem& disk, const std::string& at) {
+// The owned journal recovers one of held(plain, steps). One without its manifest holds no
+// journal: it is absent, and a create there succeeds and recovers empty.
+Verify owned_verify(bool plain, std::vector<State> steps) {
+	return [plain, steps](fl::filesystem& disk, const std::string& at) {
+		const auto allowed = held(plain, steps);
 		State state;
-		try { Owned x(disk, false); state = x.recovered; } catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
+		const auto root = disk.list();
+		const bool has_directory = std::find(root.begin(), root.end(), "own") != root.end();
+		const auto names = has_directory ? disk.list("own") : std::vector<std::string>{};
+		if (std::find(names.begin(), names.end(), "manifest") == names.end()) {
+			state = absent;
+			try { Owned again(disk, true); } catch (const std::exception& error) { check(false, std::string("a create where no manifest is succeeds: ") + error.what() + ", " + at); return; }
+		}
+		try { Owned x(disk, false); if (state != absent) { state = x.recovered; } else { check(x.recovered == State{}, "the created journal recovers empty: " + at); } }
+		catch (const std::exception& error) { state.bundle = std::string("recover failed: ") + error.what(); }
 		check(std::find(allowed.begin(), allowed.end(), state) != allowed.end(), "the owned journal recovers a state it held: " + show(state) + ", " + at);
 	};
 }
+// O1: the create's first manifest after its data file and lock, then a first append. An
+// interrupted create leaves no manifest, so the next create succeeds.
+void owned_create(bool plain) {
+	sweep("owned_create, " + mode_name(plain), settled_disk(plain), nothing, [](fl::filesystem& disk) { Owned x(disk, true); ++acked; x.append("x-1"); ++acked; },
+		owned_verify(plain, {absent, State{}, State{"", {"x-1"}}}));
+}
 // O1: an append's manifest after the batch.
 void owned_append(bool plain) {
-	sweep("owned_append, " + mode_name(plain), owned_base(plain), nothing, [](fl::filesystem& disk) { Owned x(disk, false); x.append("x-3"); },
-		owned_verify({x_state, State{"x-state", {"x-2", "x-3"}}}));
+	sweep("owned_append, " + mode_name(plain), owned_base(plain), nothing, [](fl::filesystem& disk) { Owned x(disk, false); x.append("x-3"); ++acked; },
+		owned_verify(plain, {x_state, State{"x-state", {"x-2", "x-3"}}}));
 }
 // O1: a checkpoint's manifest after its generation file and artifacts.
 void owned_checkpoint(bool plain) {
-	sweep("owned_checkpoint, " + mode_name(plain), owned_base(plain), nothing, [](fl::filesystem& disk) { Owned x(disk, false); x.checkpoint("x-new"); },
-		owned_verify({x_state, State{"x-new", {}}}));
+	sweep("owned_checkpoint, " + mode_name(plain), owned_base(plain), nothing, [](fl::filesystem& disk) { Owned x(disk, false); x.checkpoint("x-new"); ++acked; },
+		owned_verify(plain, {x_state, State{"x-new", {}}}));
 }
 // O2: a checkpoint, then the reclaim of the generation and artifacts it superseded.
 void owned_reclaim(bool plain) {
 	sweep("owned_reclaim, " + mode_name(plain), owned_base(plain), nothing, [](fl::filesystem& disk) {
-		Owned x(disk, false); x.checkpoint("x-new");
-		check(x.reclaim() > 0, "the reclaim removes the old generation and artifacts");
-	}, owned_verify({x_state, State{"x-new", {}}}));
+		Owned x(disk, false); x.checkpoint("x-new"); ++acked;
+		check(x.reclaim() > 0, "the reclaim removes the old generation and artifacts"); ++acked;
+	}, owned_verify(plain, {x_state, State{"x-new", {}}, State{"x-new", {}}}));
 }
 }  // namespace
 
@@ -461,8 +566,9 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "", mode = argc > 2 ? argv[2] : "";
 	const std::vector<std::pair<std::string, void (*)(bool)>> cases{
 		{"layout_new", layout_new}, {"layout_repartition", layout_repartition}, {"close", close_now}, {"commit_closes", commit_closes}, {"park", park},
-		{"transition", transition}, {"block", block}, {"bounds", bounds}, {"lose", lose}, {"open_killed", open_killed}, {"checkpoint", checkpoint},
-		{"segment", segment}, {"reclaim", reclaim}, {"owned_append", owned_append}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
+		{"transition", transition}, {"block", block}, {"bounds", bounds}, {"lose", lose}, {"open_killed", open_killed}, {"killed_checkpoint", killed_checkpoint},
+		{"killed_reclaim", killed_reclaim}, {"checkpoint", checkpoint}, {"sealed", sealed}, {"staged", staged}, {"segment", segment}, {"reclaim", reclaim},
+		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		for (const bool plain : {true, false}) {
