@@ -315,7 +315,7 @@ MUTANTS = {
     # The first append writes over the tail recovery reported without cutting it: what lies past its
     # batch reads as a new tail at the next recovery (D216).
     "append-skips-cut": ("include/journal/journal.h",
-        "\t\tif (first_append_.cut) {\n", "\t\tif (false) {\n",
+        "\t\tif (cut_tail_) {\n", "\t\tif (false) {\n",
         "journal_record_order_test", ["owned_tail", "full"]),
     # The fence cuts the data file under a write in flight, which then lands past the cut.
     "fence-cuts-in-flight": ("include/journal/journal.h",
