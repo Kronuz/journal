@@ -889,7 +889,10 @@ void owned_fence_paths(bool plain) {
 		auto operation = journal.begin_append(failed);
 		j::drive_synchronously(static_cast<j::IOOperation&>(*operation));
 		check(disk.view("own/" + owned_data).size() > acknowledged_end, "the failed append's bytes stay until it is finished, " + mode_name(plain));
-		check(eio([&] { journal.finish_append(operation); }) && journal.fenced(), "finish_append fails with EIO and fences, " + mode_name(plain));
+		check(eio([&] { operation->result(); }) && journal.fenced(), "the append's barrier fails with EIO and fences, " + mode_name(plain));
+		bool unavailable = false;
+		try { journal.finish_append(operation); } catch (const std::logic_error&) { unavailable = true; }
+		check(unavailable, "finish_append refuses the fenced append as unavailable, " + mode_name(plain));
 	});
 	failing("a fence while a write is in flight", true, [&](fl::filesystem& disk) {
 		j::Journal journal(directory(disk, "own")); journal.recover([](std::uint64_t, std::string_view) {});

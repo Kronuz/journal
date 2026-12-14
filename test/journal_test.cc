@@ -258,11 +258,8 @@ void append_failures(std::size_t chunk = std::numeric_limits<std::size_t>::max()
 					auto comparison = synchronous->clone(); comparison.power_loss(keep_visible);
 					check(batches == recover_values(comparison), "synchronous and suspended drivers recover identical histories under identical faults");
 				}
-				check(batches == std::vector<std::string>{"first"} || batches == std::vector<std::string>({"first", "second"}),
-					"crash keeps the previous acknowledged prefix and at most the interrupted batch");
-				if (operation == operation_count && after) {
-					check(batches.size() == 2, "completed directory barrier preserves new frontier even when its call reports failure");
-				}
+				// Even a barrier that ran and then reported failure: the fence cuts its batch (append.md).
+				check(batches == std::vector<std::string>{"first"}, "a failed append's batch leaves the data file at the fence; a crash keeps the acknowledged prefix");
 			}
 			// Process death preserves the visible namespace, unlike power loss.
 			// Recovery must seal its selected frontier before a later power loss.
