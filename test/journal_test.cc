@@ -511,18 +511,41 @@ void corruption() {
 		auto model = two.clone(); model.visible.at("manifest")->visible[byte] ^= 1;
 		check(throws([&] { replay(model); }), "every corrupted manifest byte fails closed");
 	}
+	// Recovery reports what it cut (D213): the bytes, and 1 batch when the cut batch's header verified.
+	{
+		auto model = two.clone(); Frontier report;
+		check(replay(model, &report) == std::vector<std::string>{"first", "second"} && report.truncated == Truncation{}, "a clean reopen reports nothing truncated");
+	}
 	for (std::size_t byte = 0; byte < size; ++byte) {
 		auto model = two.clone(); model.visible.at(std::string(data_name))->visible[byte] ^= 1;
 		if (byte < first) { check(throws([&] { replay(model); }), "every corrupted byte before the last batch fails closed: " + std::to_string(byte)); continue; }
-		check(replay(model) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first),
+		Frontier report;
+		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first),
 			"a corrupted last batch reads as its torn tail, truncated: " + std::to_string(byte));
+		check(report.truncated == Truncation{size - first, byte >= first + 24 ? 1u : 0u}, "the corrupted last batch's cut is reported: " + std::to_string(byte));
 	}
 	for (std::size_t length = 0; length < size; ++length) {
 		auto model = two.clone(); model.visible.at(std::string(data_name))->visible.resize(length);
 		if (length < 28) { check(throws([&] { replay(model); }), "a truncated data file header fails closed"); continue; }
 		const auto expected = length < first ? std::vector<std::string>{} : std::vector<std::string>{"first"};
-		check(replay(model) == expected && model.visible.at(std::string(data_name))->visible == data.substr(0, length < first ? 28 : first),
+		const std::size_t end = length < first ? 28 : first;
+		Frontier report;
+		check(replay(model, &report) == expected && model.visible.at(std::string(data_name))->visible == data.substr(0, end),
 			"a truncation recovers the whole batches before it: " + std::to_string(length));
+		check(report.truncated == Truncation{length - end, length - end >= 24 ? 1u : 0u}, "the truncation's cut is reported: " + std::to_string(length));
+	}
+	{
+		// A damaged batch before one whose header never reached the disk reads as the tail (D213):
+		// both are cut, and the report names their bytes and the one header that verified.
+		auto model = two.clone();
+		{ MemoryIO io(model); Journal journal(io, 1024); journal.recover([](auto, auto) {}); journal.append_batch("third"); }
+		auto& bytes = model.visible.at(std::string(data_name))->visible;
+		check(bytes.size() == size + 24 + 5, "a third batch follows the second");
+		bytes[first + 24] ^= 1; bytes.replace(size, 24, std::string(24, '\0'));
+		Frontier report;
+		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first) &&
+			report.truncated == Truncation{size - first + 24 + 5, 1},
+			"a damaged batch before a lost header is cut, both reported");
 	}
 	for (auto missing : {std::string("manifest"), std::string(data_name), std::string("owner.lock")}) {
 		auto model = baseline.clone(); model.visible.erase(missing);

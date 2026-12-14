@@ -207,13 +207,14 @@ Model initialized(std::size_t chunk = std::numeric_limits<std::size_t>::max()) {
 	journal.create(identity()); journal.append_batch("first");
 	return model.clone();
 }
-std::vector<std::string> replay(Model& model) {
+std::vector<std::string> replay(Model& model, Frontier* recovered = nullptr) {
 	MemoryIO io(model); Journal journal(io, 1024);
 	std::vector<std::string> batches;
 	auto frontier = journal.recover([&](auto sequence, std::string_view batch) {
 		check(sequence == batches.size() + 1, "replay is contiguous"); batches.emplace_back(batch);
 	});
 	check(frontier.sequence == batches.size(), "recovered frontier matches replay");
+	if (recovered) { *recovered = frontier; }
 	return batches;
 }
 

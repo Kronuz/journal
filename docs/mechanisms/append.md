@@ -55,14 +55,22 @@ The owned manifest's frontier is its generation's start: `offset` the file heade
    keeps a payload that holds journal bytes from faking one: a copied header verifies only where
    it was first written.
 4. Otherwise the rest is the torn tail of the append in flight: recovery truncates the file at
-   the end.
+   the end and reports what it cut, never silently (D213): the recovered frontier's `truncated`
+   (`Truncation`) holds the bytes cut and the batches among them whose header verified, at most
+   one (a torn or damaged batch; zero when only zeros or a header's prefix were there). A clean
+   reopen reports zero. Every later frontier of the session keeps the report; a create and a
+   shared group report zero (a group's batches are in the host's turn log).
 5. Recovery ends with the data file's `SyncData`, after the truncation if any: the batch a killed
    process wrote and never synced is read back whole and replayed, so it reaches the device (or,
    in plain mode, is ordered ahead of the next append) before the consumer acts on it
    ([recovery-sync](recovery-sync.md)), and a dropped truncation never leaves a torn tail after
    the next append. Then the directory sync seals a manifest a dead process renamed (O3).
 
-What a cut can leave, in each mode:
+What a cut can leave, in each mode. The table assumes the device writes a 512-byte sector whole,
+old or new, as faultfs models it: an append's first write rewrites the sector that holds the
+previous batch's tail, and a device that tears inside a sector damages that acknowledged batch,
+which then reads as the torn tail (truncated and reported, or `Corruption` if a later header
+survives).
 
 | Cut | What the file holds after the last whole batch | Recovery |
 |---|---|---|
@@ -73,10 +81,25 @@ What a cut can leave, in each mode:
 
 The rule cannot tell damage confined to the last batch from a torn append, nor a file cut short
 at or before the last batch from a crash before it: nothing is written after either to testify.
-Recovery reads both as the torn tail and truncates them, where the manifest's frontier made both
-`Corruption` before. That is the price of the one barrier, and the turn log pays the same for its
-last turn. A damaged byte anywhere before the last batch, header or payload, is still
-`Corruption`, and so are the manifest's and the data file header's.
+Recovery reads both as the torn tail and truncates them, reporting the cut, where the manifest's
+frontier made both `Corruption` before. That is the price of the one barrier, and the turn log
+pays the same for its last turn. A damaged byte, header or payload, before the last batch whose
+header reached the disk is still `Corruption`, and so are the manifest's and the data file
+header's. Damage followed only by batches whose headers were lost reads as the tail: with the
+second of three batches damaged and the third's header lost, recovery returns the first and
+reports both cut.
+
+## A failed barrier
+
+An append whose barrier fails (`EIO`, before or after the call ran) throws and is not
+acknowledged, and the journal and its store are fenced: every later append is refused, writing
+nothing, until the store is reopened by a recovery (D214). The failed batch's outcome is
+indeterminate, as after a crash before the barrier returns: its bytes may sit whole in the page
+cache, so a same-boot recovery replays it and its `SyncData` makes it durable, while a power loss
+first keeps it or not, never torn. On Linux a writeback error the failed `fdatasync` consumed is
+not reported again, so the recovery's barrier can return 0 with the bytes never on the media; the
+turn log makes the same choice (recovery-sync, L7). The caller treats the error as an unknown
+outcome.
 
 The scan reads the tail once: after a crash, the append in flight (at most the batch bound); after
 a clean close, nothing. Each offset costs a 4-byte magic compare, and a CRC only where the magic
@@ -109,10 +132,19 @@ The rows of [record-order](record-order.md) this changes:
   half or last byte unwritten, its header half unwritten, its header alone, zeros, and a torn
   batch whose payload holds the first batch's bytes: each recovers the two whole batches, and an
   append after it recovers in place. A damaged second batch with the third after it is
-  `Corruption` and truncates nothing; the same damage with nothing after it reads as the tail.
+  `Corruption` and truncates nothing; the same damage with nothing after it reads as the tail, and
+  so does damage before a lost header (t-2 damaged, t-3's header zeroed: `{t-1}`, 2,048 bytes and
+  1 batch reported). Each image checks the reported `Truncation` by value, and the clean reopen
+  after an append reports zero.
+- `journal_record_order_owned_failed_barrier_{plain,full}`: an append's sync fails with `EIO`,
+  before and after the call ran: the append throws, the store is fenced, a later append is refused
+  with no mutation and the file's bytes unchanged; a power loss then recovers the batch or not
+  under every crash draw, and a same-boot reopen replays it whole and appends after it.
 - `journal_journal` (`corruption`): over two batches, every flipped byte of the manifest, the
   data file header and the first batch fails closed; every flipped byte of the last batch, and
-  every truncation past the file header, recovers the whole batches before it, truncated;
+  every truncation past the file header, recovers the whole batches before it, truncated, and
+  reports the cut bytes and whether the cut batch's header verified, by value; a damaged second
+  batch before a third whose header is lost recovers the first and reports both;
   `checkpoint_corruption` the same for a generation's one batch. `store_limits_and_pins`: a
   normal append is admitted exactly when the hard bytes leave its batch and header, and the entry
   limit never refuses it (it adds no name).
@@ -123,7 +155,10 @@ The rows of [record-order](record-order.md) this changes:
 - Mutants (`test/mutants.py`): `append-accepts-torn` (recovery skips the payload CRC),
   `damage-reads-as-tail` (no scan for a later header) and `header-unbound` (the header CRC without
   the offset), each killed by `owned_tail`; `recover-skips-barrier` (no `SyncData` at recovery's
-  end), killed by `served_owned`.
+  end), killed by `served_owned`; `recover-drops-report` (the truncation unreported), killed by
+  `owned_tail`. `recover-at-manifest` reverts the recovery rule (recovery stops at the manifest's
+  frontier and truncates the batches after it): `owned_append` fails at it, the rule's
+  fails-without.
 
 ## Cost
 

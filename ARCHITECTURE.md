@@ -19,7 +19,8 @@ Measurements and qualification records are in [docs/MEASUREMENTS.md](docs/MEASUR
 ### Contract
 
 One serialized executor owns a journal. `append_batch()` returns after the append's one
-durability barrier ([docs/mechanisms/append.md](docs/mechanisms/append.md)):
+durability barrier (in macOS plain mode ordered, not persisted: a prefix survives;
+[docs/mechanisms/append.md](docs/mechanisms/append.md)):
 
 ```text
 Append complete batch → sync_data the generation file → return frontier

@@ -10,14 +10,18 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
-- An owned journal's append is durable on one barrier: it writes its batch and makes one
-  `File::sync_data` (`F_FULLFSYNC` in full mode, `F_BARRIERFSYNC` in macOS plain mode, `fdatasync`
-  on Linux) where it also published a manifest naming the batch (a pending file, an ordering
-  point, a rename and a directory sync). Recovery reads whole batches from the generation's start
-  and truncates the torn tail; a batch header that verifies past a damaged batch makes it
-  `Corruption`. Damage confined to the last batch, or a file cut short, now reads as that torn
-  tail instead of `Corruption`
+- An owned journal's append is durable on one barrier (in macOS plain mode ordered, not
+  persisted: a prefix survives): it writes its batch and makes one `File::sync_data`
+  (`F_FULLFSYNC` in full mode, `F_BARRIERFSYNC` in macOS plain mode, `fdatasync` on Linux) where it
+  also published a manifest naming the batch (a pending file, an ordering point, a rename and a
+  directory sync). Recovery reads whole batches from the generation's start and truncates the torn
+  tail; a batch header that verifies past a damaged batch makes it `Corruption`. Damage confined to
+  the last batch, or a file cut short, now reads as that torn tail instead of `Corruption`
   ([docs/mechanisms/append.md](docs/mechanisms/append.md)).
+- Added `Frontier::truncated` (`Truncation`): what the owned recovery cut past the last whole
+  batch, its bytes and the batches among them whose header verified; zero on a clean reopen.
+- An append whose barrier fails fences the journal: every later append is refused until a
+  recovery reopens it, and the failed batch's outcome is indeterminate.
 - Format: the owned manifest names its generation's start, not its last batch, and a batch
   header's CRC also covers the data file header's CRC and the batch's offset. No reader for the
   older layout (greenfield).

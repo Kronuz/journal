@@ -279,6 +279,16 @@ MUTANTS = {
     "recover-skips-barrier": ("include/journal/journal.h",
         "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart", "\t\t\t// A process restart",
         "journal_record_order_test", ["served_owned", "full"]),
+    # The owned recover truncates without reporting what it cut (D213).
+    "recover-drops-report": ("include/journal/journal.h",
+        "frontier_.truncated = {size - frontier_.offset, batches};", "(void)batches;",
+        "journal_record_order_test", ["owned_tail", "full"]),
+    # The recovery rule reverted: the owned recover stops at the manifest's frontier and truncates
+    # the batches after it, as the manifest-per-append layout did (R6's fails-without).
+    "recover-at-manifest": ([
+        ("include/journal/journal.h", "\t\t\t\tif (!end) { break; }\n", "\t\t\t\tif (end || !end) { break; }\n"),
+        ("include/journal/journal.h", "\t\t\tif (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption(\"a damaged batch before a later one\"); }\n", ""),
+        ], None, None, "journal_record_order_test", ["owned_append", "full"]),
 }
 
 def build(name, flags):

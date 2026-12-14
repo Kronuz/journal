@@ -36,6 +36,15 @@
 
 namespace kronuz::journal {
 
+// What an owned recovery cut from its data file past the last whole batch (docs/mechanisms/append.md,
+// "Recovery"): the bytes, and the batches among them whose header verified (a torn or damaged
+// batch, at most one; zero when only a header's prefix or zeros were there).
+struct Truncation {
+	std::uint64_t bytes = 0;
+	std::uint64_t batches = 0;
+	bool operator==(const Truncation&) const = default;
+};
+
 struct Frontier {
 	Identity identity{};
 	std::uint64_t generation = 1;
@@ -50,6 +59,9 @@ struct Frontier {
 	// (Store::close); empty for none. It supersedes the batches after the checkpoint, so a record
 	// with any has sequence >= base_sequence and the consumer takes the later of it and its own.
 	std::string closed;
+	// What the recovery that opened this session truncated; zero after a create and for a shared
+	// group (its turn log is the host's). Kept, unchanged, by every later frontier of the session.
+	Truncation truncated;
 };
 
 // A session-bound publication selection, not a file pin or durable identifier.
@@ -320,7 +332,16 @@ public:
 				frontier_.offset = end; ++frontier_.sequence;
 			}
 			if (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption("a damaged batch before a later one"); }
-			if (size > frontier_.offset) { data_->truncate(frontier_.offset); }
+			if (size > frontier_.offset) {
+				std::uint64_t batches = 0;
+				if (size - frontier_.offset >= batch_header_size) {
+					std::array<char, batch_header_size> raw{};
+					read_all(*data_, frontier_.offset, raw);
+					batches = header_verifies(seal, frontier_.offset, std::string_view(raw.data(), raw.size())) ? 1 : 0;
+				}
+				frontier_.truncated = {size - frontier_.offset, batches};
+				data_->truncate(frontier_.offset);
+			}
 			// What a killed process wrote and never synced, read back whole and replayed, reaches
 			// the device (in plain mode, ahead of the next append) before the consumer acts on it.
 			detail::sync_data_file(io_, *data_);
