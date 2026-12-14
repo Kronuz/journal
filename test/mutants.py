@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Applies one named mutant to the checkout, builds the test that must kill it, and runs it:
-# exit 0 when the test fails (killed), 1 when it passes (survived). `mutants.py NAME [cmake flags]`.
+# exit 0 when the test fails (killed), 1 when it passes (survived), 2 when it hangs past the time
+# limit (the harness fails: a hang proves nothing). It prints the run's whole output.
+# `mutants.py NAME [cmake flags]`.
 # `mutants.py --build NAME [cmake flags]` only builds it at .scratch/m-NAME/ and restores the
 # source: a fails-without job's --build, whose command runs that test plainly. A mutant whose path
 # is a list applies each (path, old, new) in it.
@@ -299,11 +301,27 @@ MUTANTS = {
     "fence-keeps-tail": ("include/journal/journal.h",
         "\t\ttry { data_->truncate(frontier_.offset); detail::sync_data_file(io_, *data_); } catch (...) {}\n", "",
         "journal_record_order_test", ["owned_failed_barrier", "full"]),
-    # The recovery does not write its last batch again: pages a failed barrier kept clean stay off
-    # the media under a later acknowledged append (D215, piece 2).
-    "recover-skips-rewrite": ("include/journal/journal.h",
-        "\t\t\tif (frontier_.sequence != frontier_.base_sequence) {\n\t\t\t\twrite_all(", "\t\t\tif (false) {\n\t\t\t\twrite_all(",
+    # The first append does not write the last batch recovery kept again: pages a failed barrier
+    # kept clean stay off the media under a later acknowledged append (D215, piece 2; D216).
+    "append-skips-rewrite": ("include/journal/journal.h",
+        "std::exchange(first_append_.rewrite, std::nullopt),", "std::nullopt,",
         "journal_record_order_test", ["owned_failed_barrier", "full"]),
+    # The first append writes its batch before the rewrite's barrier: a power cut can keep the batch
+    # and lose the rewrite, damage before a whole batch (D216).
+    "rewrite-skips-barrier": ("include/journal/mutation.h",
+        "case Phase::RewritePayload: phase_ = Phase::Settle; break;", "case Phase::RewritePayload: phase_ = Phase::Header; break;",
+        "journal_record_order_test", ["owned_failed_barrier", "full"]),
+    # Recovery cuts the torn tail it reports: a recovery killed after the cut leaves the next one
+    # nothing to report (review R7; D216's fails-without).
+    "cut-at-recovery": ("include/journal/journal.h",
+        "\t\t\t\tfrontier_.truncated = {size - frontier_.offset, batches};\n",
+        "\t\t\t\tfrontier_.truncated = {size - frontier_.offset, batches};\n\t\t\t\tdata_->truncate(frontier_.offset);\n",
+        "journal_record_order_test", ["owned_killed_report", "full"]),
+    # The first append writes over the tail recovery reported without cutting it: what lies past its
+    # batch reads as a new tail at the next recovery (D216).
+    "append-skips-cut": ("include/journal/journal.h",
+        "\t\tif (first_append_.cut) {\n", "\t\tif (false) {\n",
+        "journal_record_order_test", ["owned_tail", "full"]),
     # The fence cuts the data file under a write in flight, which then lands past the cut.
     "fence-cuts-in-flight": ("include/journal/journal.h",
         "operation && operation->in_flight()) { return; }", "operation && false) { return; }",
@@ -338,10 +356,14 @@ def main():
     command = build(sys.argv[1], sys.argv[2:])
     try:
         result = subprocess.run(command, timeout=180, capture_output=True, text=True, errors="replace")
-        print(result.stdout[-2000:], result.stderr[-2000:])
-        killed = result.returncode != 0
-    except subprocess.TimeoutExpired:
-        print("timed out: the test hangs"); killed = True
+    except subprocess.TimeoutExpired as hang:
+        for stream in (hang.stdout, hang.stderr):
+            if stream:
+                print(stream if isinstance(stream, str) else stream.decode(errors="replace"))
+        print("TIMED OUT: the test hangs past 180 s; the harness fails, the mutant is not killed")
+        return 2
+    print(result.stdout, result.stderr, sep="\n")
+    killed = result.returncode != 0
     print("KILLED" if killed else "SURVIVED")
     return 0 if killed else 1
 
