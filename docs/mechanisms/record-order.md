@@ -233,6 +233,7 @@ What a new group (`layout_new`, `transition`) may recover, per mode:
 | `owned_tail` | O4 | the tail rule's images: torn, damaged, and a payload holding a batch's bytes ([append](append.md)) |
 | `owned_killed_report` | O3, O4 | the torn tail reported until the first append cuts it: a reader-only open writes nothing; a killed recovery, and the first append killed or cut by power at each mutation |
 | `owned_failed_barrier` | O4 | a failed barrier's outcomes (bytes dropped, pages kept clean, ran then failed), killed at each mutation of the append and its fence; the same-boot reopen and the append after it |
+| `owned_recovery_fails` | O3, O4 | after a failed barrier kept t-2's pages clean, the same-boot recovery's barrier fails (kept clean, dropped, ran then failed), or its first append's rewrite or rewrite barrier does: the next recovery's batches and report, and an append after it |
 | `owned_fence_paths` | O4 | every way an owned append ends unacknowledged: the fence cuts its bytes, once nothing of it is in flight |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |

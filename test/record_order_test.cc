@@ -948,6 +948,75 @@ void failed_barrier_with(bool plain, const std::string& failed) {
 // A 3-byte batch shares its page with the next append's start; a 10,000-byte one spans pages the
 // next append never writes, so only the first append's rewrite makes them durable.
 void owned_failed_barrier(bool plain) { failed_barrier_with(plain, "t-2"); failed_barrier_with(plain, std::string(10000, '2')); }
+// A reopened session's first append rewrites t-1 (sync 1); t-2's barrier (sync 2) fails with its
+// pages kept clean and the process dies before the fence: t-2 was never acknowledged. The same-boot
+// recovery's barrier then fails, or its first append's rewrite or rewrite barrier does. Recovery
+// writes nothing (D216), so a barrier that runs over t-2's clean pages leaves them unwritten: the
+// next recovery returns {t-1}; in full mode the sync persisted t-2's size, so it reports t-2's
+// extent, zeros, as the tail (plain mode's barrier persists nothing: no tail). Checked by value: the
+// second recovery's batches and report, and an append after it surviving a power loss.
+void owned_recovery_fails(bool plain) {
+	for (const std::string failed : {std::string("t-2"), std::string(10000, '2')}) {
+		const auto base = [&] { auto disk = settled_disk(plain); { Owned x(disk, true); x.append("t-1"); } fl::io(disk).flush_device(); return disk; }();
+		const auto acknowledged_end = base.view("own/" + owned_data).size();
+		const fl::fault kept_rule{fl::op::sync, 2, EIO, false, true};
+		const auto name = std::to_string(failed.size()) + "-byte t-2, " + mode_name(plain);
+		std::uint64_t writes = 0;
+		{
+			auto disk = base.snapshot(); Owned x(disk, false); disk.add_fault(kept_rule);
+			const auto before = disk.operations(fl::op::write);
+			try { x.append(failed); } catch (const std::exception&) {}
+			writes = disk.operations(fl::op::write) - before;
+		}
+		// Killed after the rewrite's writes and barrier, t-2's writes and its barrier's call.
+		auto killed = base.snapshot();
+		{ Owned x(killed, false); killed.add_fault(kept_rule); killed.power_off_after(writes + 2); try { x.append(failed); } catch (const std::exception&) {} }
+		killed.power_on(); killed.clear_faults();
+		check(killed.view("own/" + owned_data).size() == acknowledged_end + 24 + failed.size(), "the kill leaves t-2 in the page cache: " + name);
+		const Batches one{"t-1"}, two{"t-1", failed};
+		const j::Truncation none{}, zeros = plain ? none : j::Truncation{24 + failed.size(), 0};
+		struct Failure { std::string what; fl::fault rule; Batches second; j::Truncation report; bool at_append; };
+		for (const auto& [what, rule, second, report, at_append] : std::vector<Failure>{
+				{"the recovery's barrier fails, pages kept clean", fl::fault{fl::op::sync, 1, EIO, false, true}, two, none, false},
+				{"the recovery's barrier fails, bytes dropped", fl::fault{fl::op::sync, 1, EIO, false, false}, one, none, false},
+				{"the recovery's barrier runs, then fails", fl::fault{fl::op::sync, 1, EIO, true, false}, one, zeros, false},
+				{"the first append's rewrite fails", fl::fault{fl::op::write, 1, EIO, false, false}, two, none, true},
+				{"the first append's rewrite barrier fails, pages kept clean", fl::fault{fl::op::sync, 1, EIO, false, true}, two, none, true}}) {
+			const auto at = what + ", " + name;
+			auto disk = killed.snapshot();
+			bool threw = false;
+			if (!at_append) {
+				disk.add_fault(rule);
+				try { Owned y(disk, false); } catch (const std::system_error& error) { threw = error.code().value() == EIO; } catch (const std::exception&) {}
+				check(threw, "the first recovery fails with EIO: " + at);
+			} else {
+				try {
+					Owned y(disk, false);
+					check(y.recovered.batches == two, "the first recovery returns {t-1, t-2} from the page cache: " + at);
+					disk.add_fault(rule);
+					try { y.append("t-3"); } catch (const std::system_error& error) { threw = error.code().value() == EIO; }
+					check(threw && y.store.fenced(), "its first append fails with EIO and fences: " + at);
+				} catch (const std::exception& error) { check(false, "the first recovery threw " + std::string(error.what()) + ": " + at); }
+			}
+			disk.clear_faults();
+			Batches got; j::Truncation reported;
+			try { Owned z(disk, false); got = z.recovered.batches; reported = z.truncated; z.append("t-3"); }
+			catch (const std::exception& error) { check(false, "the second recovery threw " + std::string(error.what()) + ": " + at); continue; }
+			check(got == second, "the second recovery returns " + shown(second) + ", got " + shown(got) + ": " + at);
+			check(reported == report, "the second recovery reports {" + std::to_string(report.bytes) + ", " + std::to_string(report.batches) + "}, got {"
+				+ std::to_string(reported.bytes) + ", " + std::to_string(reported.batches) + "}: " + at);
+			auto after = got; after.push_back("t-3");
+			for (std::size_t draw = 0; draw < draws; ++draw) {
+				try {
+					const auto kept = recovered_after_power_loss(disk, draw, draw);
+					check(plain ? prefix_of(kept, after) || kept == one || kept == two : kept == after,
+						"a power loss after the second recovery's append keeps " + shown(after) + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
+				} catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
+			}
+		}
+	}
+	std::cout << "owned_recovery_fails, " << mode_name(plain) << '\n';
+}
 // Every way an owned append ends unacknowledged discards its bytes from the data file, durably,
 // once nothing of it is in flight: Store::append, Store::begin_append, Journal::append_batch,
 // begin_append then finish_append, and a fence while one of its writes is in flight. An append
@@ -1099,7 +1168,7 @@ int main(int argc, char** argv) {
 		{"transition", transition}, {"block", block}, {"bounds", bounds}, {"lose", lose}, {"open_killed", open_killed}, {"killed_checkpoint", killed_checkpoint},
 		{"killed_reclaim", killed_reclaim}, {"served_checkpoint", served_checkpoint}, {"served_append", served_append}, {"served_close", served_close},
 		{"served_found", served_found}, {"served_owned", served_owned}, {"checkpoint", checkpoint}, {"sealed", sealed}, {"staged", staged}, {"segment", segment}, {"reclaim", reclaim},
-		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_barrier", owned_barrier}, {"owned_tail", owned_tail}, {"owned_killed_report", owned_killed_report}, {"owned_failed_barrier", owned_failed_barrier}, {"owned_fence_paths", owned_fence_paths}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
+		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_barrier", owned_barrier}, {"owned_tail", owned_tail}, {"owned_killed_report", owned_killed_report}, {"owned_failed_barrier", owned_failed_barrier}, {"owned_recovery_fails", owned_recovery_fails}, {"owned_fence_paths", owned_fence_paths}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		for (const bool plain : {true, false}) {

@@ -171,6 +171,16 @@ barrier), and every append acknowledged after it. A power cut during that rewrit
 not: the rewrite writes the bytes recovery read, so a sector it tears holds them old or new, and
 t-2 is whole or reads as the torn tail, with nothing after it until the rewrite's barrier returned.
 
+A same-boot recovery whose own barrier fails throws (`EIO`), so it returns nothing and t-2 stays
+unacknowledged. Recovery writes nothing, so its barrier never writes t-2's pages kept clean: if
+the failure keeps them clean, the next recovery replays t-2 from the page cache; if it drops them,
+or the barrier ran and then failed (the size reaches the disk, the pages do not), the next
+recovery returns {t-1} and, after a full-mode sync that ran, reports t-2's extent, zeros, as the
+tail (a plain-mode barrier persists no size).
+Either is the outcome D214 allows an unacknowledged batch. A first append whose rewrite, or its
+barrier, fails fences like any failed append; the next recovery replays t-2 from the page cache
+and its first append rewrites it.
+
 The scan reads the tail once: after a crash, the append in flight (at most the batch bound); after
 a clean close, nothing. Each offset costs a 4-byte magic compare, and a CRC only where the magic
 matches. Recovery writes nothing. The session's first append pays for the rest, once: the cut, a
@@ -237,6 +247,13 @@ The rows of [record-order](record-order.md) this changes:
   or what was acknowledged, then appending in place; and the reopen killed after each of its
   mutations, a second reopen returning the same and an append after it surviving a power loss (a
   prefix in plain mode).
+- `journal_record_order_owned_recovery_fails_{plain,full}`: t-2's barrier fails with its pages
+  kept clean in a reopened session (its first append rewrote t-1) and the process dies before the
+  fence; then the same-boot recovery's barrier fails (pages kept clean, bytes dropped, or after it
+  ran), or its first append's rewrite write or rewrite barrier fails. By value, for a 3-byte and a
+  10,000-byte t-2: the failure (`EIO`, and the store fenced at an append), the next recovery's
+  batches and `Truncation` (`{t-1}` and, in full mode, t-2's extent of zeros reported after a sync that ran),
+  and an append after it surviving a power loss under the twelve draws (a prefix in plain mode).
 - `journal_record_order_owned_fence_paths_{plain,full}`: every way an owned append ends
   unacknowledged, each with a 10,000-byte batch whose barrier fails with its pages kept clean:
   `Store::append`, `Store::begin_append`, `Journal::append_batch`, `begin_append` then
@@ -272,7 +289,8 @@ The rows of [record-order](record-order.md) this changes:
   the tail it reports, as before D216) is killed by `owned_killed_report`, its fails-without;
   `append-skips-cut` (the first append writes over the tail without cutting it) by `owned_tail`;
   `rewrite-skips-barrier` (the batch written before the rewrite's barrier) by
-  `owned_failed_barrier`. `mutants.py` prints each run's whole output, and a run that hangs past
+  `owned_failed_barrier`; `recover-rewrites` (recovery writes the last batch again before its
+  barrier, as D215 did) by `owned_recovery_fails`. `mutants.py` prints each run's whole output, and a run that hangs past
   180 s fails the harness (exit 2), never counting as killed.
 
 ## Cost

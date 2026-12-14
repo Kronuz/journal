@@ -317,6 +317,13 @@ MUTANTS = {
         "\t\t\t\tfrontier_.truncated = {size - frontier_.offset, batches};\n",
         "\t\t\t\tfrontier_.truncated = {size - frontier_.offset, batches};\n\t\t\t\tdata_->truncate(frontier_.offset);\n",
         "journal_record_order_test", ["owned_killed_report", "full"]),
+    # Recovery writes the last batch it keeps again before its barrier (D215's piece 2, which D216
+    # moved to the first append): a barrier that runs, then fails, makes an unacknowledged t-2 durable.
+    "recover-rewrites": ("include/journal/journal.h",
+        "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart",
+        "\t\t\tif (first_append_.rewrite) { write_all(*data_, first_append_.rewrite->offset, first_append_.rewrite->header + first_append_.rewrite->payload); }\n"
+        "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart",
+        "journal_record_order_test", ["owned_recovery_fails", "full"]),
     # The first append writes over the tail recovery reported without cutting it: what lies past its
     # batch reads as a new tail at the next recovery (D216).
     "append-skips-cut": ("include/journal/journal.h",
