@@ -496,7 +496,8 @@ std::string batch_header(const std::string& data, std::uint64_t offset, std::uin
 }
 
 // Recovery reads batches until one is not whole (docs/mechanisms/append.md): damage before the
-// last batch fails closed; the last batch's damage, or a truncation, reads as a torn tail.
+// last batch fails closed; the last batch's damage, or a truncation, reads as a torn tail, which
+// recovery reports and leaves for the first append to cut (D216).
 void corruption() {
 	auto baseline = initialized();
 	auto two = initialized();
@@ -516,9 +517,9 @@ void corruption() {
 	for (std::size_t byte = 0; byte < size; ++byte) {
 		auto model = two.clone(); model.visible.at(std::string(data_name))->visible[byte] ^= 1;
 		if (byte < first) { check(throws([&] { replay(model); }), "every corrupted byte before the last batch fails closed: " + std::to_string(byte)); continue; }
-		Frontier report;
-		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first),
-			"a corrupted last batch reads as its torn tail, truncated: " + std::to_string(byte));
+		Frontier report; const auto image = model.visible.at(std::string(data_name))->visible;
+		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == image,
+			"a corrupted last batch reads as its torn tail, left in place: " + std::to_string(byte));
 		check(report.truncated == Truncation{size - first, byte >= first + 24 ? 1u : 0u}, "the corrupted last batch's cut is reported: " + std::to_string(byte));
 	}
 	for (std::size_t length = 0; length < size; ++length) {
@@ -527,8 +528,8 @@ void corruption() {
 		const auto expected = length < first ? std::vector<std::string>{} : std::vector<std::string>{"first"};
 		const std::size_t end = length < first ? 28 : first;
 		Frontier report;
-		check(replay(model, &report) == expected && model.visible.at(std::string(data_name))->visible == data.substr(0, end),
-			"a truncation recovers the whole batches before it: " + std::to_string(length));
+		check(replay(model, &report) == expected && model.visible.at(std::string(data_name))->visible == data.substr(0, length),
+			"a truncation recovers the whole batches before it, the file as it was: " + std::to_string(length));
 		check(report.truncated == Truncation{length - end, length - end >= 24 ? 1u : 0u}, "the truncation's cut is reported: " + std::to_string(length));
 	}
 	{
@@ -539,10 +540,13 @@ void corruption() {
 		auto& bytes = model.visible.at(std::string(data_name))->visible;
 		check(bytes.size() == size + 24 + 5, "a third batch follows the second");
 		bytes[first + 24] ^= 1; bytes.replace(size, 24, std::string(24, '\0'));
-		Frontier report;
-		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first) &&
+		Frontier report; const auto image = bytes;
+		check(replay(model, &report) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == image &&
 			report.truncated == Truncation{size - first + 24 + 5, 1},
-			"a damaged batch before a lost header is cut, both reported");
+			"a damaged batch before a lost header reads as the tail, both reported");
+		{ MemoryIO io(model); Journal journal(io, 1024); journal.recover([](auto, auto) {}); journal.append_batch("again"); }
+		check(model.visible.at(std::string(data_name))->visible.size() == first + 24 + 5 && replay(model, &report) == std::vector<std::string>{"first", "again"} &&
+			report.truncated == Truncation{}, "the first append cuts the tail: the next recovery reports nothing");
 	}
 	for (auto missing : {std::string("manifest"), std::string(data_name), std::string("owner.lock")}) {
 		auto model = baseline.clone(); model.visible.erase(missing);
@@ -572,7 +576,9 @@ void corruption() {
 		inode->visible += "unacknowledged corrupt tail";
 		check(replay(model) == std::vector<std::string>{"first"}, "unacknowledged tail is discarded after frontier verification");
 		model.power_loss(false);
-		check(replay(model) == std::vector<std::string>{"first"}, "discarded tail is durably truncated");
+		Frontier report;
+		check(replay(model, &report) == std::vector<std::string>{"first"} && report.truncated == Truncation{27, 0},
+			"after a power loss the tail is still reported, until an append cuts it");
 	}
 }
 

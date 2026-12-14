@@ -179,8 +179,8 @@ void turn_flush() {
 }
 
 // A journal's creation syncs its header through the seam, and an append its batch through the
-// data seam; recovering a torn tail truncates it and ends with the data file's barrier through
-// the data seam once (docs/mechanisms/append.md).
+// data seam; recovering a torn tail reports it, writes nothing, and ends with the data file's
+// barrier through the data seam once (docs/mechanisms/append.md).
 void journal_tail() {
 	fl::filesystem disk;
 	{
@@ -202,7 +202,7 @@ void journal_tail() {
 	std::size_t batches = 0;
 	journal.recover([&](auto, auto) { ++batches; });
 	expect(batches, 1, "recovery replays the acknowledged batch");
-	expect(io.counts.seam_data, 1, "the recovery's barrier after truncating the torn tail syncs through the data seam once");
+	expect(io.counts.seam_data, 1, "the recovery's barrier syncs through the data seam once");
 	expect(io.counts.seam, 0, "recovery makes no other file sync");
 	expect(io.counts.direct + io.counts.direct_data, 0, "recovery syncs no file past the seam");
 }

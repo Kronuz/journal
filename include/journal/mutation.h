@@ -26,6 +26,7 @@
 #include "primitives.h"
 #include "completion/operation.h"
 #include <exception>
+#include <optional>
 #include <vector>
 
 namespace kronuz::journal {
@@ -115,11 +116,20 @@ class PublicationSteps {
 	Phase phase_ = Phase::Create;
 };
 
+// The last batch an owned recovery kept, written again by the session's first append under its own
+// barrier (docs/mechanisms/append.md, "The first append").
+struct BatchRewrite {
+	std::uint64_t offset = 0;
+	std::string header, payload;
+};
+
 } // namespace detail
 
-// One append transaction: the batch's writes, then its one barrier, the append's
-// durability point (docs/mechanisms/append.md). Drivers retain this object through every accepted primitive. Completion and
-// destruction run on the storage owner; backends only schedule completions.
+// One append transaction: the batch's writes, then its one barrier, the append's durability point
+// (docs/mechanisms/append.md). A session's first append after an owned recovery first writes the
+// last batch kept again and makes it durable on a barrier of its own. Drivers retain this object
+// through every accepted primitive. Completion and destruction run on the storage owner; backends
+// only schedule completions.
 class AppendMutation : public IOOperation {
   public:
 	AppendMutation(const AppendMutation &) = delete;
@@ -168,8 +178,10 @@ class AppendMutation : public IOOperation {
 				turned_ = true;
 			} else if (phase_ == Phase::Barrier) {
 				phase_ = Phase::Done;
+			} else if (phase_ == Phase::Settle) {
+				phase_ = Phase::Header;
 			} else {
-				auto &bytes = phase_ == Phase::Header ? header_ : payload_;
+				const auto bytes = written_bytes();
 				if (!completion.count || completion.count > std::min<std::size_t>(detail::artifact_chunk_size,
 																				  bytes.size() - written_)) {
 					throw std::runtime_error("journal write made invalid progress");
@@ -177,7 +189,11 @@ class AppendMutation : public IOOperation {
 				written_ += completion.count;
 				if (written_ == bytes.size()) {
 					written_ = 0;
-					phase_ = phase_ == Phase::Header && !payload_.empty() ? Phase::Payload : Phase::Barrier;
+					switch (phase_) {
+					case Phase::RewriteHeader: phase_ = rewrite_->payload.empty() ? Phase::Settle : Phase::RewritePayload; break;
+					case Phase::RewritePayload: phase_ = Phase::Settle; break;
+					default: phase_ = phase_ == Phase::Header && !payload_.empty() ? Phase::Payload : Phase::Barrier; break;
+					}
 				}
 			}
 			if (!done()) {
@@ -210,9 +226,10 @@ class AppendMutation : public IOOperation {
 	}
 	AppendMutation(std::shared_ptr<IO> io, std::shared_ptr<detail::OwnerSession> owner,
 				   std::shared_ptr<File> data, std::uint64_t offset, std::string header, std::string payload,
-				   MutationToken token)
+				   std::optional<detail::BatchRewrite> rewrite, MutationToken token)
 		: io_(std::move(io)), owner_(std::move(owner)), data_(std::move(data)), offset_(offset),
-		  header_(std::move(header)), payload_(std::move(payload)) {
+		  header_(std::move(header)), payload_(std::move(payload)), rewrite_(std::move(rewrite)),
+		  phase_(rewrite_ ? Phase::RewriteHeader : Phase::Header) {
 		request_.token = token;
 		refresh_request();
 		owner_->mutation_active = true;
@@ -234,20 +251,35 @@ class AppendMutation : public IOOperation {
 		request_.file = data_;
 		// The barrier is File::sync_data, the turn log's: durable in full mode and on Linux, and in
 		// macOS plain mode ordered ahead of the next append's write (record-order.md, O4).
-		request_.kind = phase_ == Phase::Barrier ? PrimitiveKind::SyncData : PrimitiveKind::Write;
-		if (phase_ != Phase::Barrier) {
-			const auto &bytes = phase_ == Phase::Header ? header_ : payload_;
-			request_.offset = offset_ + (phase_ == Phase::Payload ? header_.size() : 0) + written_;
-			request_.bytes = std::string_view(bytes).substr(written_, detail::artifact_chunk_size);
+		request_.kind = phase_ == Phase::Barrier || phase_ == Phase::Settle ? PrimitiveKind::SyncData : PrimitiveKind::Write;
+		if (request_.kind == PrimitiveKind::Write) {
+			std::uint64_t at = offset_;
+			switch (phase_) {
+			case Phase::RewriteHeader: at = rewrite_->offset; break;
+			case Phase::RewritePayload: at = rewrite_->offset + rewrite_->header.size(); break;
+			case Phase::Payload: at = offset_ + header_.size(); break;
+			default: break;
+			}
+			request_.offset = at + written_;
+			request_.bytes = written_bytes().substr(written_, detail::artifact_chunk_size);
 		}
 		request_.token = token;
 	}
-	enum class Phase { Header, Payload, Barrier, Done, Turn };
+	std::string_view written_bytes() const {
+		switch (phase_) {
+		case Phase::RewriteHeader: return rewrite_->header;
+		case Phase::RewritePayload: return rewrite_->payload;
+		case Phase::Payload: return payload_;
+		default: return header_;
+		}
+	}
+	enum class Phase { RewriteHeader, RewritePayload, Settle, Header, Payload, Barrier, Done, Turn };
 	std::shared_ptr<IO> io_;
 	std::shared_ptr<detail::OwnerSession> owner_;
 	std::shared_ptr<File> data_;
 	std::uint64_t offset_;
 	std::string header_, payload_;
+	std::optional<detail::BatchRewrite> rewrite_;
 	MutationRequest request_;
 	std::size_t written_ = 0;
 	Phase phase_ = Phase::Header;

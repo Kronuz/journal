@@ -333,6 +333,8 @@ public:
 				last_offset = frontier_.offset; frontier_.offset = end; ++frontier_.sequence; batch.swap(last);
 			}
 			if (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption("a damaged batch before a later one"); }
+			// The torn tail is reported, not cut: the first append cuts it and writes the last batch
+			// kept again, so every recovery until then reports it (append.md, "Recovery", D216).
 			if (size > frontier_.offset) {
 				std::uint64_t batches = 0;
 				if (size - frontier_.offset >= batch_header_size) {
@@ -341,13 +343,10 @@ public:
 					batches = header_verifies(seal, frontier_.offset, std::string_view(raw.data(), raw.size())) ? 1 : 0;
 				}
 				frontier_.truncated = {size - frontier_.offset, batches};
-				data_->truncate(frontier_.offset);
 			}
-			// The last batch kept is written again, so the barrier below makes it durable even where a
-			// failed barrier left its pages readable and never written (append.md, "A failed barrier").
+			first_append_ = {size > frontier_.offset, std::nullopt};
 			if (frontier_.sequence != frontier_.base_sequence) {
-				write_all(*data_, last_offset, batch_header(seal, last_offset, frontier_.sequence, last));
-				write_all(*data_, last_offset + batch_header_size, last);
+				first_append_.rewrite = detail::BatchRewrite{last_offset, batch_header(seal, last_offset, frontier_.sequence, last), std::move(last)};
 			}
 			// What a killed process wrote and never synced, read back whole and replayed, reaches
 			// the device (in plain mode, ahead of the next append) before the consumer acts on it.
@@ -437,15 +436,22 @@ private:
 		next.offset += growth;
 		auto header = batch_header(checksum_at_end(file_header(frontier_)), frontier_.offset, next.sequence, batch);
 		auto backend = io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {});
+		// The session's first append cuts the tail recovery reported, then writes the last batch kept
+		// again under its own barrier ahead of this batch's writes (append.md, "The first append").
+		if (first_append_.cut) {
+			try { data_->truncate(frontier_.offset); } catch (...) { owner_->failed = true; throw; }
+			first_append_.cut = false;
+		}
 		auto operation = std::shared_ptr<AppendMutation>(new AppendMutation(std::move(backend), owner_, data_,
-			frontier_.offset, std::move(header), std::string(batch),
+			frontier_.offset, std::move(header), std::string(batch), std::exchange(first_append_.rewrite, std::nullopt),
 			{owner_->mutation_identity, owner_->mutation_sequence + 1, 1}));
 		append_target_ = std::move(next); append_operation_ = operation; ++owner_->mutation_sequence; unacknowledged_ = true;
 		return operation;
 	}
 	// A fenced owned append's bytes leave the data file, durably, once none of its primitives is in
 	// flight: a failed barrier may leave them readable and never written (append.md, "A failed
-	// barrier"). Best effort: a failure here leaves them to recovery's rewrite of its last batch.
+	// barrier"). Best effort: a failure here leaves them to the next session's first append, which
+	// writes the last batch its recovery kept again.
 	void discard_unacknowledged() noexcept {
 		if (!unacknowledged_) { return; }
 		if (const auto operation = append_operation_.lock(); operation && operation->in_flight()) { return; }
@@ -467,7 +473,7 @@ public:
 		operation->result();
 		// Both metadata copies were allocated before submission. Terminal
 		// publication settlement moves them without allocating a return copy.
-		frontier_ = std::move(checkpoint_target_->selected); if (!shared()) { data_ = operation->file_; }
+		frontier_ = std::move(checkpoint_target_->selected); if (!shared()) { data_ = operation->file_; first_append_ = {}; }
 		if (std::exchange(founded_, false)) { host_->founded(group_); }  // durable and flushed: its table commits stop flushing
 		auto result = std::move(checkpoint_target_->returned); checkpoint_target_.reset();
 		operation->settled(); checkpoint_operation_.reset(); return result;
@@ -873,6 +879,9 @@ private:
 	std::weak_ptr<AppendMutation> append_operation_;
 	std::optional<Frontier> append_target_;
 	bool unacknowledged_ = false;  // an owned append's bytes are in the data file, not yet acknowledged
+	// What the owned recovery left to the session's first append: the tail to cut, the batch to rewrite.
+	struct FirstAppend { bool cut = false; std::optional<detail::BatchRewrite> rewrite; };
+	FirstAppend first_append_;
 	Frontier frontier_;
 	std::shared_ptr<DirectoryCursor> reclaim_cursor_;
 	std::weak_ptr<ReclaimMutation> reclaim_job_;

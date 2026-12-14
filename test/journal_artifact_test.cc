@@ -546,7 +546,8 @@ void checkpoint_corruption() {
 				std::vector<std::string> tail;
 				MemoryIO io(corrupted); Journal journal(io, 1024);
 				journal.recover([&](auto, auto bytes) { tail.emplace_back(bytes); }, [](auto&, auto&, auto) {});
-				check(tail.empty() && corrupted.visible.at(name)->visible.size() == 60, "a corrupt byte of the generation's last batch reads as its torn tail, truncated");
+				check(tail.empty() && corrupted.visible.at(name)->visible.size() == baseline.visible.at(name)->visible.size(),
+					"a corrupt byte of the generation's last batch reads as its torn tail, left for the first append to cut");
 				continue;
 			}
 			check(throws([&] { replay_checkpoint(corrupted); }), "every corrupt required-generation byte fails closed");
