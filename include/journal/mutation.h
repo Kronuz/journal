@@ -32,7 +32,7 @@ namespace kronuz::journal {
 
 namespace detail {
 
-// Shared manifest sequencing for bootstrap, append and checkpoint publication.
+// Shared manifest sequencing for bootstrap and checkpoint publication.
 // The state never performs IO. A driver executes exactly the exposed primitive.
 class PublicationSteps {
   public:
@@ -117,8 +117,8 @@ class PublicationSteps {
 
 } // namespace detail
 
-// One append transaction, including the final manifest namespace barrier.
-// Drivers retain this object through every accepted primitive. Completion and
+// One append transaction: the batch's writes, then its one barrier, the append's
+// durability point (docs/mechanisms/append.md). Drivers retain this object through every accepted primitive. Completion and
 // destruction run on the storage owner; backends only schedule completions.
 class AppendMutation : public IOOperation {
   public:
@@ -166,10 +166,8 @@ class AppendMutation : public IOOperation {
 			}
 			if (phase_ == Phase::Turn) {
 				turned_ = true;
-			} else if (phase_ == Phase::Publication) {
-				publication_.complete(std::move(completion));
-			} else if (phase_ == Phase::Sync) {
-				phase_ = Phase::Publication;
+			} else if (phase_ == Phase::Barrier) {
+				phase_ = Phase::Done;
 			} else {
 				auto &bytes = phase_ == Phase::Header ? header_ : payload_;
 				if (!completion.count || completion.count > std::min<std::size_t>(detail::artifact_chunk_size,
@@ -179,7 +177,7 @@ class AppendMutation : public IOOperation {
 				written_ += completion.count;
 				if (written_ == bytes.size()) {
 					written_ = 0;
-					phase_ = phase_ == Phase::Header && !payload_.empty() ? Phase::Payload : Phase::Sync;
+					phase_ = phase_ == Phase::Header && !payload_.empty() ? Phase::Payload : Phase::Barrier;
 				}
 			}
 			if (!done()) {
@@ -192,7 +190,7 @@ class AppendMutation : public IOOperation {
 		}
 		return true;
 	}
-	bool done() const noexcept override { return error_ || turned_ || (phase_ == Phase::Publication && publication_.done()); }
+	bool done() const noexcept override { return error_ || turned_ || phase_ == Phase::Done; }
 	bool in_flight() const noexcept override { return in_flight_; }
 	void result() const {
 		if (!done() || in_flight_) {
@@ -212,9 +210,9 @@ class AppendMutation : public IOOperation {
 	}
 	AppendMutation(std::shared_ptr<IO> io, std::shared_ptr<detail::OwnerSession> owner,
 				   std::shared_ptr<File> data, std::uint64_t offset, std::string header, std::string payload,
-				   std::string manifest, MutationToken token)
+				   MutationToken token)
 		: io_(std::move(io)), owner_(std::move(owner)), data_(std::move(data)), offset_(offset),
-		  header_(std::move(header)), payload_(std::move(payload)), publication_(std::move(manifest)) {
+		  header_(std::move(header)), payload_(std::move(payload)) {
 		request_.token = token;
 		refresh_request();
 		owner_->mutation_active = true;
@@ -232,27 +230,24 @@ class AppendMutation : public IOOperation {
 		if (phase_ == Phase::Turn) {
 			return;
 		}
-		if (phase_ == Phase::Publication) {
-			request_ = publication_.request();
-		} else {
-			request_ = {};
-			request_.file = data_;
-			request_.kind = phase_ == Phase::Sync ? PrimitiveKind::Sync : PrimitiveKind::Write;
-			if (phase_ != Phase::Sync) {
-				const auto &bytes = phase_ == Phase::Header ? header_ : payload_;
-				request_.offset = offset_ + (phase_ == Phase::Payload ? header_.size() : 0) + written_;
-				request_.bytes = std::string_view(bytes).substr(written_, detail::artifact_chunk_size);
-			}
+		request_ = {};
+		request_.file = data_;
+		// The barrier is File::sync_data, the turn log's: durable in full mode and on Linux, and in
+		// macOS plain mode ordered ahead of the next append's write (record-order.md, O4).
+		request_.kind = phase_ == Phase::Barrier ? PrimitiveKind::SyncData : PrimitiveKind::Write;
+		if (phase_ != Phase::Barrier) {
+			const auto &bytes = phase_ == Phase::Header ? header_ : payload_;
+			request_.offset = offset_ + (phase_ == Phase::Payload ? header_.size() : 0) + written_;
+			request_.bytes = std::string_view(bytes).substr(written_, detail::artifact_chunk_size);
 		}
 		request_.token = token;
 	}
-	enum class Phase { Header, Payload, Sync, Publication, Turn };
+	enum class Phase { Header, Payload, Barrier, Done, Turn };
 	std::shared_ptr<IO> io_;
 	std::shared_ptr<detail::OwnerSession> owner_;
 	std::shared_ptr<File> data_;
 	std::uint64_t offset_;
 	std::string header_, payload_;
-	detail::PublicationSteps publication_;
 	MutationRequest request_;
 	std::size_t written_ = 0;
 	Phase phase_ = Phase::Header;

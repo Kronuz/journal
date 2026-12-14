@@ -6,7 +6,8 @@ reclaims what they replace. It has no Raft, network, or application dependency:
 I/O backends. Two backends sit behind one `Store` facade:
 
 - **The per-group journal** (`journal.h`): one directory per store, a manifest that names
-  the durable frontier, and immutable checkpoint artifacts.
+  the current generation and its checkpoint, a generation file its appends grow on one
+  barrier each, and immutable checkpoint artifacts.
 - **The shared turn log** (`turn_log.h`, `turn_driver.h`): one log per core, carrying
   every group on that core, one durability barrier per turn for all of them. Its groups
   and logs live in one directory per host (`host.h`).
@@ -17,16 +18,15 @@ Measurements and qualification records are in [docs/MEASUREMENTS.md](docs/MEASUR
 
 ### Contract
 
-One serialized executor owns a journal. `append_batch()` returns after the append's final
-durability barrier:
+One serialized executor owns a journal. `append_batch()` returns after the append's one
+durability barrier ([docs/mechanisms/append.md](docs/mechanisms/append.md)):
 
 ```text
-Append complete batch → sync journal → create/write temporary manifest
-→ sync manifest → replace manifest → sync directory → return frontier
+Append complete batch → sync_data the generation file → return frontier
 ```
 
 The frontier names the storage identity, generation, byte offset, and contiguous batch
-sequence. Batches carry checksums for framing and payload; native structs never reach
+sequence; the manifest names the generation's start, and the batches after it are the file's. Batches carry checksums for framing and payload; native structs never reach
 the disk. CRC-32C detects accidental corruption and does not authenticate data; `crc32c()` and `Checksum` forward to `kronuz::crc32c` (the crc32c library), the one implementation, with the same bytes on disk. The batch
 bound defaults to 64 MiB, and admission rejects an oversized batch before storage
 changes. The `IO` instance outlives the journal and every builder, prepared handle, and
@@ -39,9 +39,10 @@ becomes an empty store silently.
 
 `recover(callback)` hands complete batches to the callback one at a time, each view
 expiring when the callback returns. The callback builds unpublished state, usable only
-once recovery succeeds. Corruption or truncation anywhere in the required prefix,
-including the last acknowledged batch, fails closed; extra bytes past the frontier are
-discarded only after the prefix validates.
+once recovery succeeds. The first batch that is not whole ends the log and is truncated as
+the torn tail of the append in flight, unless a batch header verifies after it: then it is
+damage, and recovery fails closed. Damage in the manifest or the data file's header fails
+closed too; damage confined to the last batch, or a file cut short, reads as the torn tail.
 
 Every uncertain I/O or callback failure **fences** the journal until a fresh instance
 recovers; the owner lock stays held while fenced. A failed append has an unknown outcome,

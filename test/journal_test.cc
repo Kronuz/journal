@@ -489,18 +489,40 @@ void recovery_failures(bool extra_tail = false, bool checkpointed = false) {
 	std::cout << "recovery operations tested: " << operation_count << '\n';
 }
 
+// A batch header as an append writes it at `offset`: its CRC also covers the data file header's
+// CRC and the offset (docs/mechanisms/append.md).
+std::string batch_header(const std::string& data, std::uint64_t offset, std::uint32_t length, std::uint64_t sequence, std::uint32_t payload) {
+	std::string header, bound(data.substr(24, 4));
+	put32(header, 0x3142544bu); put32(header, length); put64(header, sequence); put32(header, payload);
+	put64(bound, offset); bound += header; put32(header, crc32c(bound));
+	return header;
+}
+
+// Recovery reads batches until one is not whole (docs/mechanisms/append.md): damage before the
+// last batch fails closed; the last batch's damage, or a truncation, reads as a torn tail.
 void corruption() {
 	auto baseline = initialized();
-	for (const auto name : {std::string_view("manifest"), data_name}) {
-		auto length = baseline.visible.at(std::string(name))->visible.size();
-		for (std::size_t byte = 0; byte < length; ++byte) {
-			auto model = baseline.clone(); model.visible.at(std::string(name))->visible[byte] ^= 1;
-			check(throws([&] { replay(model); }), "every corrupted durable byte fails closed");
-		}
+	auto two = initialized();
+	{ MemoryIO io(two); Journal journal(io, 1024); journal.recover([](auto, auto) {}); journal.append_batch("second"); }
+	const auto data = two.visible.at(std::string(data_name))->visible;
+	const std::size_t first = 28 + 24 + 5, size = data.size();  // where "second", the last batch, starts
+	check(size == first + 24 + 6 && data.substr(first + 24) == "second", "two batches follow the data file header");
+	for (std::size_t byte = 0; byte < two.visible.at("manifest")->visible.size(); ++byte) {
+		auto model = two.clone(); model.visible.at("manifest")->visible[byte] ^= 1;
+		check(throws([&] { replay(model); }), "every corrupted manifest byte fails closed");
 	}
-	for (std::size_t length = 0; length < baseline.visible.at(std::string(data_name))->visible.size(); ++length) {
-		auto model = baseline.clone(); model.visible.at(std::string(data_name))->visible.resize(length);
-		check(throws([&] { replay(model); }), "every truncation of acknowledged history fails closed");
+	for (std::size_t byte = 0; byte < size; ++byte) {
+		auto model = two.clone(); model.visible.at(std::string(data_name))->visible[byte] ^= 1;
+		if (byte < first) { check(throws([&] { replay(model); }), "every corrupted byte before the last batch fails closed: " + std::to_string(byte)); continue; }
+		check(replay(model) == std::vector<std::string>{"first"} && model.visible.at(std::string(data_name))->visible == data.substr(0, first),
+			"a corrupted last batch reads as its torn tail, truncated: " + std::to_string(byte));
+	}
+	for (std::size_t length = 0; length < size; ++length) {
+		auto model = two.clone(); model.visible.at(std::string(data_name))->visible.resize(length);
+		if (length < 28) { check(throws([&] { replay(model); }), "a truncated data file header fails closed"); continue; }
+		const auto expected = length < first ? std::vector<std::string>{} : std::vector<std::string>{"first"};
+		check(replay(model) == expected && model.visible.at(std::string(data_name))->visible == data.substr(0, length < first ? 28 : first),
+			"a truncation recovers the whole batches before it: " + std::to_string(length));
 	}
 	for (auto missing : {std::string("manifest"), std::string(data_name), std::string("owner.lock")}) {
 		auto model = baseline.clone(); model.visible.erase(missing);
@@ -516,17 +538,13 @@ void corruption() {
 	{
 		auto model = baseline.clone();
 		auto& bytes = model.visible.at(std::string(data_name))->visible;
-		std::string header;
-		put32(header, 0x3142544bu); put32(header, 1025); put64(header, 1); put32(header, crc32c("first")); put32(header, crc32c(header));
-		bytes.replace(28, 24, header);
+		bytes.replace(28, 24, batch_header(bytes, 28, 1025, 1, crc32c("first")));
 		check(throws([&] { replay(model); }), "checksummed oversized length is rejected before allocation");
 	}
 	{
 		auto model = baseline.clone();
 		auto& bytes = model.visible.at(std::string(data_name))->visible;
-		std::string header;
-		put32(header, 0x3142544bu); put32(header, 5); put64(header, 2); put32(header, crc32c("first")); put32(header, crc32c(header));
-		bytes.replace(28, 24, header);
+		bytes.replace(28, 24, batch_header(bytes, 28, 5, 2, crc32c("first")));
 		check(throws([&] { replay(model); }), "checksummed noncontiguous sequence is rejected");
 	}
 	{

@@ -172,11 +172,14 @@ void actual_backend(const std::filesystem::path &directory) {
 	}
 	check(journal.finish_append(operation).sequence == 1, "terminal barrier permits acknowledged frontier");
 	auto raw = queue.stats(); auto stats = counts(raw);
-	check(stats.native_submitted >= 5 && stats.native_completed == stats.native_submitted,
-		  "actual journal and manifest writes use reaped native IO");
-	check(stats.fallback_completed == stats.fallback_submitted && stats.fallback_submitted >= 1,
-		  "validated composite operations use the bounded fallback slot");
-	check(raw.file_write_bytes == 150000 + 24 + 56, "backend reports exact completed file write bytes");
+	// The header, three 64 KiB-bounded payload chunks and the barrier (docs/mechanisms/append.md).
+	check(steps == 5 && stats.native_submitted == 5 && stats.native_completed == stats.native_submitted,
+		  "the batch's writes and its one barrier use reaped native IO");
+	check(issued(raw, PrimitiveKind::SyncData) == 1 && issued(raw, PrimitiveKind::Write) == 4,
+		  "the append is four writes and one data barrier");
+	check(stats.fallback_submitted == 0 && stats.fallback_completed == 0,
+		  "an append publishes no manifest: no composite operation");
+	check(raw.file_write_bytes == 150000 + 24, "backend reports exact completed file write bytes");
 	check(!queue.busy() && !queue.poll(), "drained queue has no retained result");
 	std::cout << "native=" << stats.native_completed << " fallback=" << stats.fallback_completed
 			  << " steps=" << steps << '\n';

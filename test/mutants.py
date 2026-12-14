@@ -221,10 +221,6 @@ MUTANTS = {
         "if (!closing.empty()) { close_into_table(closing); }",
         "for (auto& record : closing) { std::vector<TurnRecord> one{record}; close_into_table(one); }",
         "journal_sync_seam_test", ["commit_closes"]),
-    # An owned append's peak counts the closed hard state no owned manifest carries.
-    "footprint-counts-closed": ("include/journal/journal.h",
-        "{{growth + maximum_owned_manifest_size, 1}", "{{growth + maximum_manifest_size, 1}",
-        "journal_journal_test", ["footprint_plans"]),
     # An owned manifest carrying a closed hard state recovers instead of failing closed.
     "owned-accepts-closed": ("include/journal/journal.h",
         "\t\t\tif (!frontier_.closed.empty()) { throw Corruption(\"an owned manifest carries no closed hard state\"); }\n", "",
@@ -267,6 +263,22 @@ MUTANTS = {
         ("include/journal/turn_log.h", "detail::sync_file(io_, *file); io_.sync_directory(); ++stats_.segments_prepared;",
             "detail::sync_file(io_, *file); ++stats_.segments_prepared;"),
         ], None, None, "journal_record_order_test", ["served_close", "full"]),
+    # The owned recover accepts a batch whose payload does not verify: a torn tail (append.md).
+    "append-accepts-torn": ("include/journal/journal.h",
+        "return crc32c(payload) == checksum ? offset + batch_header_size + length : 0;", "return offset + batch_header_size + length;",
+        "journal_record_order_test", ["owned_tail", "full"]),
+    # The owned recover reads a damaged batch with a later one after it as a torn tail (append.md, step 3).
+    "damage-reads-as-tail": ("include/journal/journal.h",
+        "\t\t\tif (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption(\"a damaged batch before a later one\"); }\n", "",
+        "journal_record_order_test", ["owned_tail", "full"]),
+    # A batch header's CRC not bound to its offset: a payload holding a batch's bytes reads as damage.
+    "header-unbound": ("include/journal/journal.h",
+        "put32(bound, seal); put64(bound, offset); bound.append", "put32(bound, seal); (void)offset; bound.append",
+        "journal_record_order_test", ["owned_tail", "full"]),
+    # The owned recover serves a batch a dead process never synced without its barrier (append.md, step 5).
+    "recover-skips-barrier": ("include/journal/journal.h",
+        "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart", "\t\t\t// A process restart",
+        "journal_record_order_test", ["served_owned", "full"]),
 }
 
 def build(name, flags):

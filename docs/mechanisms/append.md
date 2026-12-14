@@ -3,17 +3,19 @@
 > `Journal::recover` (`journal.h`).
 > Consumers: Xapiand's cluster found waits on one put (Xapiand msg-913); consensus and Detent
 > through the pin chain.
-> Format: the owned journal's manifest no longer names its batches; greenfield (D43), no reader
-> for the older layout.
+> Format: the owned journal's manifest no longer names its batches, and a batch header's CRC
+> covers its offset; greenfield (D43), no reader for the older layout.
 
 # The owned append: one barrier
 
 An owned journal (`Journal(std::shared_ptr<IO>)`, no host) keeps one data file per generation:
 a file header, then batches back to back, each a 24-byte header (magic, payload length, sequence,
-payload CRC-32C, header CRC-32C) and its payload. The manifest names the generation and its
-checkpoint; a create and a checkpoint publish it. An append writes a batch and syncs it once:
-that barrier is the append's durability point, and recovery finds the log's end by reading
-batches until one does not verify.
+payload CRC-32C, header CRC-32C) and its payload. The header's CRC covers its 20 bytes of fields,
+the data file header's CRC and the batch's offset in the file, none of them stored again: a header
+verifies only in its own file, at the offset its append wrote it. The manifest names the
+generation and its checkpoint; a create and a checkpoint publish it. An append writes a batch and
+syncs it once: that barrier is the append's durability point, and recovery finds the log's end by
+reading batches until one does not verify.
 
 ## The barriers
 
@@ -40,18 +42,21 @@ at the turn's barrier ([record-order](record-order.md), L1), with no manifest. I
 The owned manifest's frontier is its generation's start: `offset` the file header's size,
 `sequence` the generation's base. Recovery reads the data file from there:
 
-1. A batch is **whole** when its 24 header bytes are in the file, the header's CRC verifies, its
-   magic is the batch magic, its sequence is the previous batch's plus one, its length is within
-   the journal's batch bound and the file, and its payload's CRC verifies. Recovery replays each
-   whole batch in order.
-2. The first batch that is not whole ends the log: recovery truncates the file there.
-3. **Damage, not a tail:** when that batch's header verifies, so its extent is known, and a whole
-   batch with the next sequence begins where it ends, recovery throws `Corruption` and truncates
-   nothing. An append writes only after the previous append's barrier returned, so a whole later
-   batch proves the earlier one was durable (the turn log's rule 6,
-   [turn-log-damage](turn-log-damage.md)). The check reads at that one offset, never inside a
-   payload, so a payload holding journal bytes cannot fake it.
-4. Recovery ends with the data file's `SyncData`, after the truncation if any: the batch a killed
+1. A batch is **whole** when its 24 header bytes are in the file, its magic is the batch magic,
+   its header's CRC verifies at its offset, its payload is in the file and its payload's CRC
+   verifies. Recovery replays each whole batch in order.
+2. A header that verifies with another sequence than the previous batch's plus one, or a length
+   past the journal's batch bound, is `Corruption`: an append wrote it there, so no crash left it.
+3. The first batch that is not whole ends the log, unless **a later header verifies**: recovery
+   reads the rest of the file, and a batch header that verifies at its own offset anywhere past the
+   end's start is `Corruption`, with nothing truncated. An append writes only after the previous
+   append's barrier returned, so a header written later proves the batch at the end was durable
+   whole (the turn log's rule 6, [turn-log-damage](turn-log-damage.md)). The offset in the CRC
+   keeps a payload that holds journal bytes from faking one: a copied header verifies only where
+   it was first written.
+4. Otherwise the rest is the torn tail of the append in flight: recovery truncates the file at
+   the end.
+5. Recovery ends with the data file's `SyncData`, after the truncation if any: the batch a killed
    process wrote and never synced is read back whole and replayed, so it reaches the device (or,
    in plain mode, is ordered ahead of the next append) before the consumer acts on it
    ([recovery-sync](recovery-sync.md)), and a dropped truncation never leaves a torn tail after
@@ -66,10 +71,16 @@ What a cut can leave, in each mode:
 | After the barrier returned | the whole batch: full mode and Linux | the batch |
 | After the barrier returned, macOS plain | the batch, or none of it and nothing after it: the barrier orders but does not persist | a prefix of the acknowledged batches, as for every plain-mode record ([sync-mode](sync-mode.md), "What survives") |
 
-The rule cannot tell a damaged last batch, or a damaged header, from a torn one: neither has a
-whole batch after it at a known offset. Recovery truncates either, where the manifest's frontier
-made both `Corruption` before. That is the price of the one barrier; the turn log pays the same for
-its last turn. Damage anywhere before the last batch, in a payload, is still `Corruption`.
+The rule cannot tell damage confined to the last batch from a torn append, nor a file cut short
+at or before the last batch from a crash before it: nothing is written after either to testify.
+Recovery reads both as the torn tail and truncates them, where the manifest's frontier made both
+`Corruption` before. That is the price of the one barrier, and the turn log pays the same for its
+last turn. A damaged byte anywhere before the last batch, header or payload, is still
+`Corruption`, and so are the manifest's and the data file header's.
+
+The scan reads the tail once: after a crash, the append in flight (at most the batch bound); after
+a clean close, nothing. Each offset costs a 4-byte magic compare, and a CRC only where the magic
+matches.
 
 ## The record order
 
@@ -78,7 +89,7 @@ The rows of [record-order](record-order.md) this changes:
 | # | Record | Names | Before | After |
 |---|---|---|---|---|
 | O1 | A manifest, by create or checkpoint | its bytes; the generation file, the artifacts; the create's, the lock | also by append, naming the data file's batches | by create and checkpoint only; it names the generation's start, not its batches |
-| O3 | The open's seal of what it read | what a dead process renamed, and a batch it wrote and never synced | `sync_directory`; the data file synced only after a truncation | the data file's `SyncData` always (step 4), then `sync_directory` |
+| O3 | The open's seal of what it read | what a dead process renamed, and a batch it wrote and never synced | `sync_directory`; the data file synced only after a truncation | the data file's `SyncData` always (step 5), then `sync_directory` |
 | O4 | A batch (`AppendMutation`, new row) | itself, and the batches before it | (the manifest of O1 named it) | its writes, then the barrier; recovery accepts it only whole. Safe: full mode and Linux make it durable at the barrier; macOS plain orders it ahead of the next append, so a cut keeps a prefix |
 
 ## Tests
@@ -90,13 +101,29 @@ The rows of [record-order](record-order.md) this changes:
   one in flight; in plain mode any prefix up to the one in flight; never a torn batch. An append
   after the recovery then recovers in place. The uncut run checks that the appends leave the
   manifest's bytes as the checkpoint wrote them.
-- `journal_record_order_owned_barrier_{plain,full}`: each append, through `Journal::append_batch`,
-  `Store::append` and a completion-driven `begin_append`, adds exactly one sync to faultfs's
-  counter (`filesystem::syncs()`) and no other mutation than its writes.
+- `journal_record_order_owned_barrier_{plain,full}`: each append, through `Store::append`,
+  `Journal::append_batch` and `begin_append` driven state by state, adds exactly one sync to
+  faultfs's counters (`filesystem::syncs()`, `operations(op::sync)`) and no mutation but its
+  writes; in full mode a crash that keeps only durable state then recovers every batch.
+- `journal_record_order_owned_tail_{plain,full}`: images of the tail rule. A third batch's payload
+  half or last byte unwritten, its header half unwritten, its header alone, zeros, and a torn
+  batch whose payload holds the first batch's bytes: each recovers the two whole batches, and an
+  append after it recovers in place. A damaged second batch with the third after it is
+  `Corruption` and truncates nothing; the same damage with nothing after it reads as the tail.
+- `journal_journal` (`corruption`): over two batches, every flipped byte of the manifest, the
+  data file header and the first batch fails closed; every flipped byte of the last batch, and
+  every truncation past the file header, recovers the whole batches before it, truncated;
+  `checkpoint_corruption` the same for a generation's one batch. `store_limits_and_pins`: a
+  normal append is admitted exactly when the hard bytes leave its batch and header, and the entry
+  limit never refuses it (it adds no name).
+- `journal_completion`: the native queue runs the append as four writes and one `SyncData`, no
+  composite operation; `journal_sync_seam`: an append makes one data barrier, and recovery one.
 - `journal_record_order_served_owned_{plain,full}`: an append killed after each mutation, then the
   restart's recover served and a power cut: the second restart serves what the first served.
-- Mutants (`test/mutants.py`): `append-accepts-torn` (recovery skips the payload CRC) and
-  `recover-skips-barrier` (no `SyncData` at recovery's end), each killed by the sweeps above.
+- Mutants (`test/mutants.py`): `append-accepts-torn` (recovery skips the payload CRC),
+  `damage-reads-as-tail` (no scan for a later header) and `header-unbound` (the header CRC without
+  the offset), each killed by `owned_tail`; `recover-skips-barrier` (no `SyncData` at recovery's
+  end), killed by `served_owned`.
 
 ## Cost
 

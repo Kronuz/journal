@@ -6,6 +6,24 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-09
+
+### Changed
+
+- An owned journal's append is durable on one barrier: it writes its batch and makes one
+  `File::sync_data` (`F_FULLFSYNC` in full mode, `F_BARRIERFSYNC` in macOS plain mode, `fdatasync`
+  on Linux) where it also published a manifest naming the batch (a pending file, an ordering
+  point, a rename and a directory sync). Recovery reads whole batches from the generation's start
+  and truncates the torn tail; a batch header that verifies past a damaged batch makes it
+  `Corruption`. Damage confined to the last batch, or a file cut short, now reads as that torn
+  tail instead of `Corruption`
+  ([docs/mechanisms/append.md](docs/mechanisms/append.md)).
+- Format: the owned manifest names its generation's start, not its last batch, and a batch
+  header's CRC also covers the data file header's CRC and the batch's offset. No reader for the
+  older layout (greenfield).
+- `Journal::append_footprint` and `append_plan` count the batch alone: an append makes no
+  pending manifest.
+
 ## 2026-12-08
 
 ### Changed

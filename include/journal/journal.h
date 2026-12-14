@@ -83,7 +83,7 @@ struct MutationPlan {
 
 // Synchronous, single-owner opaque storage batches. IO outlives the journal
 // and every artifact builder, prepared handle, and reader.
-// Successful append returns only after the manifest's directory barrier.
+// Successful append returns only after its batch's barrier (docs/mechanisms/append.md).
 // Recover callbacks must build unpublished state: a later batch can fail.
 class Journal {
 public:
@@ -135,7 +135,7 @@ public:
 	static MutationPlan append_footprint(std::size_t payload_bound) {
 		if (payload_bound > std::numeric_limits<std::uint32_t>::max()) { throw std::length_error("journal batch wire bound"); }
 		auto growth = std::uint64_t(batch_header_size) + payload_bound;
-		return {{growth + maximum_owned_manifest_size, 1}, {growth, 0}, {}};
+		return {{growth, 0}, {growth, 0}, {}};
 	}
 	MutationPlan append_plan(std::size_t payload_bound) const {
 		available();
@@ -286,9 +286,13 @@ public:
 			frontier_ = decode_manifest(std::string_view(raw.data(), static_cast<std::size_t>(manifest_length)));
 			if (!frontier_.closed.empty()) { throw Corruption("an owned manifest carries no closed hard state"); }
 			data_ = io_.open_existing(data_name(frontier_));
-			auto size = data_->size();
-			if (size < frontier_.offset) { throw Corruption("journal shorter than durable frontier"); }
 			auto expected_header = file_header(frontier_);
+			// The manifest names its generation's start; the batches after it are the file's.
+			if (frontier_.offset != expected_header.size() || frontier_.sequence != frontier_.base_sequence) {
+				throw Corruption("an owned manifest names its generation's start");
+			}
+			auto size = data_->size();
+			if (size < frontier_.offset) { throw Corruption("journal shorter than its header"); }
 			std::array<char, file_header_v2_size> raw_header{};
 			read_all(*data_, 0, std::span<char>(raw_header.data(), expected_header.size()));
 			if (std::string_view(raw_header.data(), expected_header.size()) != expected_header) {
@@ -304,39 +308,22 @@ public:
 				}
 				restore(frontier_, checkpoint, std::span<ArtifactReader>(dependencies));
 			}
-			std::uint64_t offset = expected_header.size(), sequence = frontier_.base_sequence;
-			while (offset < frontier_.offset) {
-				if (frontier_.offset - offset < batch_header_size) { throw Corruption("truncated durable batch header"); }
-				std::array<char, batch_header_size> raw_batch{};
-				read_all(*data_, offset, raw_batch);
-				std::string_view header(raw_batch.data(), raw_batch.size());
-				if (crc32c(header.substr(0, batch_header_size - 4)) != checksum_at_end(header)) {
-					throw Corruption("batch header checksum mismatch");
-				}
-				if (get32(header) != batch_magic) { throw Corruption("invalid batch magic"); }
-				auto length = get32(header);
-				auto next_sequence = get64(header);
-				auto checksum = get32(header);
-				if (sequence == std::numeric_limits<std::uint64_t>::max() || next_sequence != sequence + 1) {
-					throw Corruption("batch sequence mismatch");
-				}
-				if (length > maximum_batch_ || length > frontier_.offset - offset - batch_header_size) {
-					throw Corruption("invalid durable batch length");
-				}
-				std::string batch(length, '\0');
-				read_all(*data_, offset + batch_header_size, std::span<char>(batch.data(), batch.size()));
-				if (crc32c(batch) != checksum) { throw Corruption("batch payload checksum mismatch"); }
+			// Whole batches from the generation's start; the first that is not whole ends the log,
+			// unless a later header verifies where it lies (docs/mechanisms/append.md, "Recovery").
+			const auto seal = checksum_at_end(expected_header);
+			std::string batch;
+			for (;;) {
+				const auto end = read_batch(*data_, size, seal, frontier_.offset, frontier_.sequence, batch);
+				if (!end) { break; }
 				// This view expires when the callback returns.
-				replay(next_sequence, std::string_view(batch));
-				offset += std::uint64_t(batch_header_size) + length;
-				sequence = next_sequence;
+				replay(frontier_.sequence + 1, std::string_view(batch));
+				frontier_.offset = end; ++frontier_.sequence;
 			}
-			if (sequence != frontier_.sequence) { throw Corruption("manifest sequence mismatch"); }
-			if (size > frontier_.offset) {
-				// Only bytes outside a fully verified frontier are disposable.
-				data_->truncate(frontier_.offset);
-				detail::sync_file(io_, *data_);
-			}
+			if (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption("a damaged batch before a later one"); }
+			if (size > frontier_.offset) { data_->truncate(frontier_.offset); }
+			// What a killed process wrote and never synced, read back whole and replayed, reaches
+			// the device (in plain mode, ahead of the next append) before the consumer acts on it.
+			detail::sync_data_file(io_, *data_);
 			// A process restart can observe a replaced manifest whose directory
 			// barrier never ran. Seal that selected namespace before using it.
 			io_.sync_directory();
@@ -424,10 +411,10 @@ private:
 		put32(header, static_cast<std::uint32_t>(batch.size()));
 		put64(header, next.sequence);
 		put32(header, crc32c(batch));
-		put32(header, crc32c(header));
+		put32(header, batch_header_checksum(checksum_at_end(file_header(frontier_)), frontier_.offset, header));
 		auto backend = io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {});
 		auto operation = std::shared_ptr<AppendMutation>(new AppendMutation(std::move(backend), owner_, data_,
-			frontier_.offset, std::move(header), std::string(batch), encode_manifest(next),
+			frontier_.offset, std::move(header), std::string(batch),
 			{owner_->mutation_identity, owner_->mutation_sequence + 1, 1}));
 		append_target_ = std::move(next); append_operation_ = operation; ++owner_->mutation_sequence;
 		return operation;
@@ -698,6 +685,50 @@ private:
 	}
 	void validate_artifact_bound(const ArtifactDescriptor& artifact) const {
 		if (artifact.length > maximum_artifact_) { throw Corruption("checkpoint artifact exceeds configured bound"); }
+	}
+	// A batch header's CRC covers its fields, its data file header's CRC (`seal`) and its own
+	// offset: a header verifies only where its append wrote it, never inside a payload.
+	static std::uint32_t batch_header_checksum(std::uint32_t seal, std::uint64_t offset, std::string_view fields) {
+		std::string bound;
+		put32(bound, seal); put64(bound, offset); bound.append(fields.substr(0, batch_header_size - 4));
+		return crc32c(bound);
+	}
+	static bool header_verifies(std::uint32_t seal, std::uint64_t offset, std::string_view header) {
+		auto magic = header;
+		return get32(magic) == batch_magic && batch_header_checksum(seal, offset, header) == checksum_at_end(header);
+	}
+	// The end of the whole batch at `offset`, the one after `sequence`, its payload in `payload`;
+	// zero when no whole batch is there. A header that verifies with another sequence, or a length
+	// past the bound, is Corruption: only damage or a foreign writer leaves it.
+	std::uint64_t read_batch(File& file, std::uint64_t size, std::uint32_t seal, std::uint64_t offset, std::uint64_t sequence, std::string& payload) const {
+		if (size < offset || size - offset < batch_header_size) { return 0; }
+		std::array<char, batch_header_size> raw{};
+		read_all(file, offset, raw);
+		std::string_view header(raw.data(), raw.size());
+		if (!header_verifies(seal, offset, header)) { return 0; }
+		header.remove_prefix(4);
+		const auto length = get32(header);
+		if (sequence == std::numeric_limits<std::uint64_t>::max() || get64(header) != sequence + 1) { throw Corruption("batch sequence mismatch"); }
+		if (length > maximum_batch_) { throw Corruption("invalid durable batch length"); }
+		const auto checksum = get32(header);
+		if (size - offset - batch_header_size < length) { return 0; }
+		payload.resize(length);
+		read_all(file, offset + batch_header_size, std::span<char>(payload.data(), payload.size()));
+		return crc32c(payload) == checksum ? offset + batch_header_size + length : 0;
+	}
+	// Whether a batch header verifies at any offset from `from`: an append wrote it after the batch
+	// that ends the log, so that batch was whole once (one append is in flight at a time).
+	static bool later_header(File& file, std::uint64_t size, std::uint32_t seal, std::uint64_t from) {
+		constexpr std::size_t window = 64 * 1024;
+		std::string bytes;
+		for (auto at = from; at <= size && size - at >= batch_header_size; at += window) {
+			bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(window + batch_header_size - 1, size - at)));
+			read_all(file, at, std::span<char>(bytes.data(), bytes.size()));
+			for (std::size_t i = 0; i < window && i + batch_header_size <= bytes.size(); ++i) {
+				if (header_verifies(seal, at + i, std::string_view(bytes).substr(i, batch_header_size))) { return true; }
+			}
+		}
+		return false;
 	}
 	static std::uint32_t checksum_at_end(std::string_view bytes) {
 		bytes.remove_prefix(bytes.size() - 4);

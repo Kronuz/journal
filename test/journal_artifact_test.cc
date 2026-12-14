@@ -217,8 +217,8 @@ void durable_staging_ownership() {
 		for (unsigned chunk = 0; chunk < 8; ++chunk) { builder.append_chunk(std::string(64 * 1024, 'x')); }
 		check(inode->visible.substr(0, 44) == prefix, "payload writes cannot overwrite immutable ownership");
 		// Model spontaneous payload writeback and a directory barrier from an
-		// interleaved append, without sealing the abandoned preparation.
-		inode->durable = inode->visible; journal.append_batch("second");
+		// interleaved operation, without sealing the abandoned preparation.
+		inode->durable = inode->visible; io.sync_directory(); journal.append_batch("second");
 	}
 	model.power_loss(false);
 	{
@@ -267,7 +267,7 @@ template <class Operation> void check_plan(Model& model, MutationPlan plan, Oper
 }
 }  // namespace
 void footprint_plans() {
-	check(Journal::append_footprint(5).peak == StorageResources{365, 1}, "format-only append bound is available before journal startup");
+	check(Journal::append_footprint(5).peak == StorageResources{29, 0}, "format-only append bound is available before journal startup: the batch, no manifest");
 	if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
 		check(throws([] { Journal::append_footprint(static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1); }), "format-only planner rejects unrepresentable payloads without IO");
 	}
@@ -541,6 +541,14 @@ void checkpoint_corruption() {
 	for (const auto& name : required) {
 		for (std::size_t byte = 0; byte < baseline.visible.at(name)->visible.size(); ++byte) {
 			auto corrupted = baseline.clone(); corrupted.visible.at(name)->visible[byte] ^= 1;
+			// The generation's one batch is its last: its damage reads as the torn tail (append.md).
+			if (name.starts_with("generation-") && byte >= 60) {
+				std::vector<std::string> tail;
+				MemoryIO io(corrupted); Journal journal(io, 1024);
+				journal.recover([&](auto, auto bytes) { tail.emplace_back(bytes); }, [](auto&, auto&, auto) {});
+				check(tail.empty() && corrupted.visible.at(name)->visible.size() == 60, "a corrupt byte of the generation's last batch reads as its torn tail, truncated");
+				continue;
+			}
 			check(throws([&] { replay_checkpoint(corrupted); }), "every corrupt required-generation byte fails closed");
 		}
 		auto missing = baseline.clone(); missing.visible.erase(name);

@@ -274,11 +274,19 @@ void store_append_and_cleanup_failures() {
 	}
 }
 void store_limits_and_pins() {
+	// After the create, the data file header (28), the manifest (56), the lock and the protected
+	// pools (512 + 1024 bytes, 2 + 4 entries) are charged: 1,620 bytes and 9 entries.
+	for (std::uint64_t bytes : {1644u, 1645u}) {
+		Model model; MemoryIO io(model); auto limits = store_limits; limits.hard.logical_bytes = bytes;
+		Store store(io, limits, 1024); store.create(identity()); ready_store(store);
+		check(store.reserve_append(AdmissionClass::Normal, 1).has_value() == (bytes == 1645), "a normal append is admitted exactly when the hard bytes leave its peak, the batch and its 24-byte header");
+	}
 	for (bool entry_limit : {false, true}) {
 		Model model; MemoryIO io(model); auto limits = store_limits;
-		if (entry_limit) { limits.hard.entries = 9; } else { limits.hard.logical_bytes = 1700; }
+		if (entry_limit) { limits.hard.entries = 9; } else { limits.hard.logical_bytes = 1644; }
 		Store store(io, limits, 1024); store.create(identity()); ready_store(store);
-		check(!store.reserve_append(AdmissionClass::Normal, 1), "Store refuses admission when either hard resource leaves no normal peak");
+		if (entry_limit) { check(store.reserve_append(AdmissionClass::Normal, 1).has_value(), "an append adds no directory entry: the entry limit leaves it admitted"); }
+		else { check(!store.reserve_append(AdmissionClass::Normal, 1), "Store refuses admission when the hard bytes leave no normal peak"); }
 		check(store.reserve_append(AdmissionClass::Control, 1).has_value(), "normal pressure preserves protected control capacity");
 		auto replacement = store.reserve_replacement(128, 128); check(replacement.has_value(), "normal pressure preserves complete replacement capacity"); store.cancel_replacement(*replacement);
 	}

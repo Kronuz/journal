@@ -178,8 +178,9 @@ void turn_flush() {
 	expect(io.counts.direct_data, 0, "a turn's barrier syncs no file past the seam");
 }
 
-// A journal's creation syncs its header through the seam; recovering a torn tail truncates it
-// and syncs the file through the seam once.
+// A journal's creation syncs its header through the seam, and an append its batch through the
+// data seam; recovering a torn tail truncates it and ends with the data file's barrier through
+// the data seam once (docs/mechanisms/append.md).
 void journal_tail() {
 	fl::filesystem disk;
 	{
@@ -187,7 +188,9 @@ void journal_tail() {
 		j::Journal journal(io, 1024);
 		journal.create(j::Identity{'A'});
 		check(io.counts.seam >= 1, "creation syncs the data file header through the seam");
+		const auto created = io.counts.seam_data;
 		journal.append_batch("first");
+		expect(io.counts.seam_data - created, 1, "an append makes one data barrier through the seam");
 		expect(io.counts.direct + io.counts.direct_data, 0, "create and append sync no file past the seam");
 	}
 	std::string data;
@@ -199,8 +202,9 @@ void journal_tail() {
 	std::size_t batches = 0;
 	journal.recover([&](auto, auto) { ++batches; });
 	expect(batches, 1, "recovery replays the acknowledged batch");
-	expect(io.counts.seam, 1, "truncating the torn tail syncs through the seam once");
-	expect(io.counts.direct, 0, "recovery syncs no file past the seam");
+	expect(io.counts.seam_data, 1, "the recovery's barrier after truncating the torn tail syncs through the data seam once");
+	expect(io.counts.seam, 0, "recovery makes no other file sync");
+	expect(io.counts.direct + io.counts.direct_data, 0, "recovery syncs no file past the seam");
 }
 
 // Opens `groups` groups on a real directory with every seam sync skipped (a host's test mode):
