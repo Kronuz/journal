@@ -358,6 +358,9 @@ public:
 			// A process restart can observe a replaced manifest whose directory
 			// barrier never ran. Seal that selected namespace before using it.
 			io_.sync_directory();
+			// A device flush in every mode, so plain mode's barriers, which only order, cannot let a
+			// later power cut take back what this recovery returns (append.md, "Recovery", D218).
+			io_.flush_device();
 			ready_ = true;
 			return frontier_;
 		} catch (...) { owner_->failed = true; throw; }
@@ -440,9 +443,10 @@ private:
 		next.offset += growth;
 		auto header = batch_header(checksum_at_end(file_header(frontier_)), frontier_.offset, next.sequence, batch);
 		auto backend = io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {});
-		// The session's first append cuts the tail recovery reported (append.md, "The first append").
+		// The session's first append cuts the tail recovery reported and syncs the cut before it
+		// writes, so its bytes cannot complete the torn batch (append.md, "The first append", D218).
 		if (cut_tail_) {
-			try { data_->truncate(frontier_.offset); } catch (...) { owner_->failed = true; throw; }
+			try { data_->truncate(frontier_.offset); detail::sync_data_file(io_, *data_); } catch (...) { owner_->failed = true; throw; }
 			cut_tail_ = false;
 		}
 		auto operation = std::shared_ptr<AppendMutation>(new AppendMutation(std::move(backend), owner_, data_,

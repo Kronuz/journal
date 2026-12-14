@@ -317,6 +317,17 @@ MUTANTS = {
     "append-skips-cut": ("include/journal/journal.h",
         "\t\tif (cut_tail_) {\n", "\t\tif (false) {\n",
         "journal_record_order_test", ["owned_tail", "full"]),
+    # The first append writes over the reported tail before its cut is durable: its bytes can
+    # complete the torn batch, which then returns whole (R12; D218's fails-without).
+    "cut-skips-sync": ("include/journal/journal.h",
+        "try { data_->truncate(frontier_.offset); detail::sync_data_file(io_, *data_); } catch (...) { owner_->failed = true; throw; }",
+        "try { data_->truncate(frontier_.offset); } catch (...) { owner_->failed = true; throw; }",
+        "journal_record_order_test", ["owned_first_append", "full"]),
+    # The owned recovery ends on barriers that only order in plain mode: a power cut can bring back
+    # a batch a fence cut, in place of what the recovery returned (R13, D218).
+    "recover-skips-flush": ("include/journal/journal.h",
+        "\t\t\tio_.flush_device();\n", "",
+        "journal_record_order_test", ["owned_failed_barrier", "plain"]),
     # The fence cuts the data file under a write in flight, which then lands past the cut.
     "fence-cuts-in-flight": ("include/journal/journal.h",
         "operation && operation->in_flight()) { return; }", "operation && false) { return; }",

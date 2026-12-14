@@ -737,13 +737,14 @@ Batches recovered_after_power_loss(const fl::filesystem& disk, std::size_t draw,
 	auto cut = disk.snapshot(); crash_with(cut, seed, draw);
 	Owned y(cut, false); return y.recovered.batches;
 }
-// D216 and D217 (append.md, "The first append"), on owned_tail's "payload's second half unwritten"
-// image: a reader-only open rewrites its last batch in place (the file's bytes unchanged), cuts
-// nothing and reports the tail; a recovery killed, or cut by power, after each of its mutations
-// leaves the next one the whole batches and the same report; the session's first append, killed
-// after each of its mutations (the cut, the batch's two writes), leaves the next recovery the
-// whole batches and, until the cut, the same report; a power cut there recovers the whole batches,
-// or with the batch once it is acknowledged (full mode), then appends in place.
+// D216, D217 and D218 (append.md, "The first append"), on owned_tail's "payload's second half
+// unwritten" image: a reader-only open rewrites its last batch in place (the file's bytes
+// unchanged), cuts nothing and reports the tail; a recovery killed, or cut by power, after each of
+// its mutations leaves the next one the whole batches and the same report; the session's first
+// append, killed after each of its mutations (the cut, its sync, the batch's two writes), leaves
+// the next recovery the whole batches and, until the cut, the same report; a power cut there
+// recovers the whole batches, or with the batch once it is acknowledged (full mode), then appends
+// in place.
 void owned_killed_report(bool plain) {
 	const std::string data = "journal-0000000000000001", t2(1000, '2');
 	const auto base = [&] { auto disk = settled_disk(plain); { Owned x(disk, true); x.append("t-1"); x.append(t2); } fl::io(disk).flush_device(); return disk; }();
@@ -762,17 +763,17 @@ void owned_killed_report(bool plain) {
 		j::Journal journal(directory(disk, "own"));
 		return journal.recover([&](std::uint64_t, std::string_view batch) { got.emplace_back(batch); }).truncated;
 	};
-	// A reader-only open: the last batch's header and payload written again in place, its two syncs,
-	// no truncate; the file's bytes as they were.
+	// A reader-only open: the last batch's header and payload written again in place, its data and
+	// directory syncs and the device flush, no truncate; the file's bytes as they were.
 	std::uint64_t recovery = 0;
 	{
 		auto disk = torn.snapshot();
-		const auto start = disk.mutations(), writes = disk.operations(fl::op::write), truncates = disk.operations(fl::op::truncate);
+		const auto start = disk.mutations(), writes = disk.operations(fl::op::write), truncates = disk.operations(fl::op::truncate), flushes = disk.operations(fl::op::flush_device);
 		Batches got; const auto report = recovered(disk, got);
 		recovery = disk.mutations() - start;
 		check(report == expected && got == whole, name("the recovery reports the torn tail, 1,024 bytes and 1 batch"));
-		check(recovery == 4 && disk.operations(fl::op::write) - writes == 2 && disk.operations(fl::op::truncate) == truncates && std::string(disk.view("own/" + data)) == bytes,
-			name("a reader-only open rewrites the last batch in place, then its data file's SyncData and the directory sync, and cuts nothing: " + std::to_string(recovery) + " mutations"));
+		check(recovery == 5 && disk.operations(fl::op::write) - writes == 2 && disk.operations(fl::op::flush_device) - flushes == 1 && disk.operations(fl::op::truncate) == truncates && std::string(disk.view("own/" + data)) == bytes,
+			name("a reader-only open rewrites the last batch in place, then its data file's SyncData, the directory sync and a device flush, and cuts nothing: " + std::to_string(recovery) + " mutations"));
 	}
 	for (std::uint64_t cut = 0; cut <= recovery; ++cut) {
 		for (std::size_t draw = 0; draw < draws; ++draw) {
@@ -798,20 +799,20 @@ void owned_killed_report(bool plain) {
 			check(got == whole && report == expected && std::string(disk.view("own/" + data)) == bytes, "the next recovery returns the whole batches and reports the same: " + at);
 		} catch (const std::exception& error) { check(false, "the next recovery threw " + std::string(error.what()) + ": " + at); }
 	}
-	// The first append: the cut, t-3's header and payload, its barrier. Per kill point, what the
-	// next recovery reports and returns.
+	// The first append: the cut and its sync, t-3's header and payload, its barrier. Per kill point,
+	// what the next recovery reports and returns.
 	std::uint64_t appending = 0;
 	{
 		auto disk = torn.snapshot(); j::Journal journal(directory(disk, "own")); journal.recover([](std::uint64_t, std::string_view) {});
 		const auto start = disk.mutations(), syncs = disk.syncs();
 		journal.append_batch("t-3");
 		appending = disk.mutations() - start;
-		check(appending == 4 && disk.syncs() - syncs == 1 && disk.view("own/" + data).size() == end + 24 + 3,
-			name("the first append is the cut, then its batch and barrier: " + std::to_string(appending) + " mutations"));
+		check(appending == 5 && disk.syncs() - syncs == 2 && disk.view("own/" + data).size() == end + 24 + 3,
+			name("the first append is the cut and its sync, then its batch and barrier: " + std::to_string(appending) + " mutations"));
 		check(std::string(disk.view("own/" + data)).substr(0, end) == bytes.substr(0, end), name("the kept batches' bytes as they were"));
 	}
 	struct Point { j::Truncation report; Batches batches; };
-	const std::vector<Point> points{{expected, whole}, {none, whole}, {{24, 1}, whole}, {none, three}};
+	const std::vector<Point> points{{expected, whole}, {none, whole}, {none, whole}, {{24, 1}, whole}, {none, three}};
 	check(points.size() == appending, name("a kill point per mutation of the first append"));
 	for (std::uint64_t kill = 0; kill < std::min<std::uint64_t>(appending, points.size()); ++kill) {
 		auto disk = torn.snapshot();
@@ -851,6 +852,146 @@ void owned_killed_report(bool plain) {
 		}
 	}
 	std::cout << "owned_killed_report, " << mode_name(plain) << ": recovery " << recovery << " mutations, the first append " << appending << '\n';
+}
+// D218 (append.md, "The first append", its table): R1's outcome (a reported torn tail X, or none) x
+// t-3's relation to X (its payload extends X's, or not) x the crash point x the mode. The first
+// append after a reported tail cuts it and syncs the cut before it writes, so its bytes never
+// complete X. Per kill point, by value, what the next recovery returns and reports; per power cut
+// (240 seeds, the twelve draws in turn), what it returns (R1's batches always, X never whole), the
+// bytes past them (sector by sector: t-3's, zeros or, before the cut is durable, X's), and an
+// append after it recovering in place. Then the cut or its sync failing.
+void owned_first_append(bool plain) {
+	constexpr std::uint64_t seeds = 240;
+	const std::string t2(1000, '2'), x_batch(1000, '3');
+	const auto base = [&] { auto disk = settled_disk(plain); { Owned x(disk, true); x.append("t-1"); x.append(t2); } fl::io(disk).flush_device(); return disk; }();
+	const auto end = base.view("own/" + owned_data).size();
+	// A batch's bytes as an append at the end writes them.
+	const auto appended = [&](const std::string& batch) { auto disk = base.snapshot(); { Owned x(disk, false); x.append(batch); } return std::string(disk.view("own/" + owned_data).substr(end)); };
+	const std::string x_image = appended(x_batch).substr(0, 24 + 500) + std::string(500, '\0');
+	auto torn = base.snapshot();
+	{ auto file = directory(torn, "own")->open_existing(owned_data); file->write_at(end, x_image); file->sync(); }
+	fl::io(torn).flush_device();
+	const Batches whole{"t-1", t2}, with_x{"t-1", t2, x_batch};
+	const j::Truncation none{}, tail{x_image.size(), 1}, header{24, 1};
+	const auto recovered = [](fl::filesystem& disk, Batches& got) {
+		j::Journal journal(directory(disk, "own"));
+		return journal.recover([&](std::uint64_t, std::string_view batch) { got.emplace_back(batch); }).truncated;
+	};
+	// The bytes past R1's batches, sector by sector: each `image`'s bytes there, or zeros.
+	const auto sectors_of = [&](std::string_view past, const std::string& image, bool zeros) {
+		for (std::uint64_t at = end; at < end + past.size();) {
+			const auto next = std::min<std::uint64_t>((at / fl::detail::sector + 1) * fl::detail::sector, end + past.size());
+			const auto got = past.substr(at - end, next - at);
+			const bool theirs = at - end + got.size() <= image.size() && got == std::string_view(image).substr(at - end, got.size());
+			if (!theirs && !(zeros && got.find_first_not_of('\0') == std::string_view::npos)) { return false; }
+			at = next;
+		}
+		return true;
+	};
+	std::size_t cuts = 0;
+	for (const bool reported : {true, false}) {
+		const auto& image = reported ? torn : base;
+		for (const auto& [relation, t3] : std::vector<std::pair<std::string, std::string>>{{"t-3 extends X", std::string(10000, '3')}, {"t-3 does not extend X", std::string(10000, '4')}}) {
+			const auto t3_image = appended(t3);
+			const Batches three{"t-1", t2, t3};
+			const auto name = std::string(reported ? "a reported tail" : "no tail") + ", " + relation + ", " + mode_name(plain);
+			// The uncut first append: its mutations and syncs (A3: two barriers after a reported tail).
+			std::uint64_t total = 0;
+			{
+				auto disk = image.snapshot(); Batches got; check(recovered(disk, got) == (reported ? tail : none) && got == whole, "R1 returns {t-1, t-2} and reports " + std::string(reported ? "X" : "nothing") + ": " + name);
+				j::Journal journal(directory(disk, "own")); journal.recover([](std::uint64_t, std::string_view) {});
+				const auto start = disk.mutations(), syncs = disk.syncs(), truncates = disk.operations(fl::op::truncate);
+				journal.append_batch(t3);
+				total = disk.mutations() - start;
+				check(total == (reported ? 5u : 3u) && disk.syncs() - syncs == (reported ? 2u : 1u) && disk.operations(fl::op::truncate) - truncates == (reported ? 1u : 0u),
+					"the first append is " + std::string(reported ? "the cut, its sync, " : "") + "its two writes and its barrier: " + std::to_string(total) + " mutations, " + std::to_string(disk.syncs() - syncs) + " syncs, " + name);
+			}
+			// Killed after each mutation (the page cache kept): the next recovery, by value.
+			struct Point { Batches batches; j::Truncation report; };
+			const std::vector<Point> points = reported
+				? std::vector<Point>{{whole, tail}, {whole, none}, {whole, none}, {whole, header}, {three, none}, {three, none}}
+				: std::vector<Point>{{whole, none}, {whole, header}, {three, none}, {three, none}};
+			for (std::uint64_t kill = 0; kill <= total && kill < points.size(); ++kill) {
+				auto killed = image.snapshot();
+				{ j::Journal journal(directory(killed, "own")); journal.recover([](std::uint64_t, std::string_view) {}); killed.power_off_after(kill); try { journal.append_batch(t3); } catch (const std::exception&) {} }
+				killed.power_on();
+				const auto at = name + ", cut after " + std::to_string(kill) + " of " + std::to_string(total);
+				{
+					auto disk = killed.snapshot();
+					try {
+						Batches got; const auto report = recovered(disk, got);
+						check(got == points[kill].batches && report == points[kill].report, "killed: the next recovery returns " + shown(points[kill].batches) + " and reports {" + std::to_string(points[kill].report.bytes) + ", " +
+							std::to_string(points[kill].report.batches) + "}, got " + shown(got) + " and {" + std::to_string(report.bytes) + ", " + std::to_string(report.batches) + "}: " + at);
+					} catch (const std::exception& error) { check(false, "killed: the next recovery threw " + std::string(error.what()) + ": " + at); }
+				}
+				// What a power loss keeps, per point: the cut (truncate), its sync, t-3's two writes, its barrier.
+				const bool cut_made = reported && kill >= 1, cut_synced = !reported || kill >= 2, written = kill >= (reported ? 4u : 2u), acknowledged = kill == total;
+				for (std::uint64_t seed = 0; seed < seeds; ++seed) {
+					++cuts;
+					auto disk = killed.snapshot();
+					crash_with(disk, seed * 7919 + 13, seed % draws);
+					const auto where = at + ", seed " + std::to_string(seed);
+					try {
+						Batches got; j::Truncation report;
+						{ Owned y(disk, false); got = y.recovered.batches; report = y.truncated; }
+						check(got != with_x, "a power loss never returns the reported batch X whole: " + where);
+						check(got == whole || (written && got == three), "a power loss returns {t-1, t-2}" + std::string(written ? " or with t-3" : "") + ", got " + shown(got) + ": " + where);
+						check(!(acknowledged && !plain) || got == three, "full mode keeps the acknowledged t-3: " + where);
+						if (got == whole) {
+							const std::string past(disk.view("own/" + owned_data).substr(end));
+							// Before the cut, X's bytes as they were; once it is made, X's sectors or zeros (the
+							// cut, a size between); once its sync returned, t-3's sectors or zeros (plain: or,
+							// the cut's epoch lost, X's sectors or zeros and nothing of t-3).
+							const bool held = !cut_made ? (!reported ? sectors_of(past, t3_image, true) : past == x_image && report == tail)
+								: !cut_synced ? sectors_of(past, x_image, true)
+								: sectors_of(past, t3_image, true) || (plain && sectors_of(past, x_image, true));
+							check(held, "the bytes past {t-1, t-2} are " + std::string(!cut_made && reported ? "X's" : !cut_synced ? "X's sectors or zeros" : "t-3's sectors or zeros") + ": " + where);
+						}
+						{ Owned y(disk, false); y.append("t-4"); }
+						auto again = got; again.push_back("t-4");
+						Owned z(disk, false);
+						check(z.recovered.batches == again && z.truncated == none, "an append after it recovers in place: " + shown(z.recovered.batches) + ", " + where);
+					} catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + where); }
+				}
+			}
+		}
+	}
+	// The cut or its sync failing: the append throws and fences; the same-boot recovery returns R1's
+	// batches and reports what the page cache holds; an append after it survives a power loss (plain:
+	// R1's batches, or with it).
+	const auto t3 = std::string(10000, '3');
+	struct Failure { std::string what; fl::fault rule; j::Truncation report; };
+	for (const auto& [what, rule, report] : std::vector<Failure>{
+			{"the cut fails", fl::fault{fl::op::truncate, 1, EIO, false, false}, tail},
+			{"the cut's sync fails, bytes dropped", fl::fault{fl::op::sync, 1, EIO, false, false}, tail},
+			{"the cut's sync fails, pages kept clean", fl::fault{fl::op::sync, 1, EIO, false, true}, none},
+			{"the cut's sync runs, then fails", fl::fault{fl::op::sync, 1, EIO, true, false}, none}}) {
+		const auto at = what + ", " + mode_name(plain);
+		auto disk = torn.snapshot();
+		{
+			j::Journal journal(directory(disk, "own")); journal.recover([](std::uint64_t, std::string_view) {});
+			disk.add_fault(rule);
+			const auto writes = disk.operations(fl::op::write);
+			bool threw = false;
+			try { journal.append_batch(t3); } catch (const std::system_error& error) { threw = error.code().value() == EIO; }
+			check(threw && journal.fenced() && disk.operations(fl::op::write) == writes, "the append fails with EIO, fenced, before any write: " + at);
+		}
+		disk.power_on(); disk.clear_faults();
+		try {
+			{
+				Owned y(disk, false);
+				check(y.recovered.batches == whole && y.truncated == report, "the same-boot recovery returns {t-1, t-2} and reports {" + std::to_string(report.bytes) + ", " + std::to_string(report.batches) +
+					"}, got " + shown(y.recovered.batches) + " and {" + std::to_string(y.truncated.bytes) + ", " + std::to_string(y.truncated.batches) + "}: " + at);
+				y.append("t-4");
+			}
+			const Batches after{"t-1", t2, "t-4"};
+			for (std::size_t draw = 0; draw < draws; ++draw) {
+				const auto kept = recovered_after_power_loss(disk, draw, draw);
+				check(kept == after || (plain && kept == whole), "a power loss after its append keeps " + shown(after) + std::string(plain ? " or {t-1, t-2}" : "") + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
+			}
+		} catch (const std::exception& error) { check(false, "the recovery after the failed cut threw " + std::string(error.what()) + ": " + at); }
+	}
+	std::cout << "owned_first_append, " << mode_name(plain) << ": " << cuts << " power cuts\n";
 }
 void failed_barrier_with(bool plain, const std::string& failed) {
 	// The session that appends t-2: it creates the journal and appends t-1, made durable.
@@ -917,8 +1058,8 @@ void failed_barrier_with(bool plain, const std::string& failed) {
 				} catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
 			}
 			// The same-boot reopen, then an append after it, cut after each of their mutations: the
-			// reopen returns what the page cache holds; once it returned, a power loss keeps it and,
-			// once acknowledged, the append (full mode), or a prefix of them (plain mode).
+			// reopen returns what the page cache holds; once it returned, a power loss keeps it in both
+			// modes (D218) and, once acknowledged, the append (full mode; plain: or not).
 			auto after = reopened; after.push_back("t-3");
 			sweep("the reopen and an append, " + at, killed, nothing, [reopened, at](fl::filesystem& disk) {
 				Owned y(disk, false);
@@ -928,16 +1069,17 @@ void failed_barrier_with(bool plain, const std::string& failed) {
 				Batches kept;
 				try { Owned z(disk, false); kept = z.recovered.batches; z.append("t-4"); }
 				catch (const std::exception& error) { check(false, "the recovery after the cut threw " + std::string(error.what()) + ": " + cut); return; }
-				// Plain mode orders without persisting: what the kill left may survive any later cut.
-				const bool held = plain ? allowed_lost(kept) || prefix_of(kept, after)
-					: (acked == 0 && (allowed_lost(kept) || kept == reopened)) || (acked == 1 && (kept == reopened || kept == after)) || (acked == 2 && kept == after);
+				// Once the reopen returned, its device flush keeps what it returned in both modes (D218);
+				// plain mode orders t-3 without persisting it.
+				const bool held = (acked == 0 && (allowed_lost(kept) || kept == reopened)) || (acked == 1 && (kept == reopened || kept == after))
+					|| (acked == 2 && (kept == after || (plain && kept == reopened)));
 				check(held, "the cut after " + std::to_string(acked) + " acknowledged steps recovers " + shown(kept) + ": " + cut);
 				auto again = kept; again.push_back("t-4");
 				try { Owned w(disk, false); check(w.recovered.batches == again, "an append after it recovers in place, " + shown(w.recovered.batches) + ": " + cut); }
 				catch (const std::exception& error) { check(false, "the recovery after an append threw " + std::string(error.what()) + ": " + cut); }
 			});
 			// The reopen killed after each of its mutations: a second same-boot reopen recovers the
-			// same, and an append after it survives a power loss (a prefix in plain mode).
+			// same, and an append after it survives a power loss (plain: the reopen's batches, or with it).
 			std::uint64_t reopening = 0;
 			{ auto disk = killed.snapshot(); const auto before = disk.mutations(); Owned y(disk, false); reopening = disk.mutations() - before; }
 			for (std::uint64_t again = 0; again < reopening; ++again) {
@@ -949,7 +1091,7 @@ void failed_barrier_with(bool plain, const std::string& failed) {
 					{ Owned y(dead, false); check(y.recovered.batches == reopened, "the second reopen recovers " + shown(reopened) + ", got " + shown(y.recovered.batches) + ": " + where); y.append("t-3"); }
 					for (std::size_t draw = 0; draw < draws; ++draw) {
 						const auto kept = recovered_after_power_loss(dead, draw, again * 7919 + draw);
-						check(plain ? allowed_lost(kept) || prefix_of(kept, after) : kept == after, "a power loss after its append keeps " + std::string(plain ? "a prefix of " : "") + shown(after) + ", got " + shown(kept) + ": " + where + ", draw " + std::to_string(draw));
+						check(kept == after || (plain && kept == reopened), "a power loss after its append keeps " + shown(after) + std::string(plain ? " or " + shown(reopened) : "") + ", got " + shown(kept) + ": " + where + ", draw " + std::to_string(draw));
 					}
 				} catch (const std::exception& error) { check(false, "the second reopen threw " + std::string(error.what()) + ": " + where); }
 			}
@@ -1021,8 +1163,8 @@ void owned_recovery_fails(bool plain) {
 			for (std::size_t draw = 0; draw < draws; ++draw) {
 				try {
 					const auto kept = recovered_after_power_loss(disk, draw, draw);
-					check(plain ? prefix_of(kept, after) || kept == one || kept == two : kept == after,
-						"a power loss after the second recovery's append keeps " + shown(after) + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
+					check(kept == after || (plain && kept == got),
+						"a power loss after the second recovery's append keeps " + shown(after) + std::string(plain ? " or " + shown(got) : "") + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
 				} catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
 			}
 		}
@@ -1031,7 +1173,7 @@ void owned_recovery_fails(bool plain) {
 }
 // What a recovery returns is durable (a consensus follower reports its last recovered index): for
 // every recovery R1 that succeeds, a power cut before any append, then R2: every batch R1 returned
-// is in R2 (full mode; plain mode keeps a prefix of what it ordered). R1 runs on each image the
+// is in R2, in both modes (D218: R1's barrier is a device flush). R1 runs on each image the
 // append of t-2 leaves when killed after each of its mutations and its fence's, per barrier outcome
 // (succeeded; failed with its bytes dropped, its pages kept clean, or after it ran), with t-2
 // appended in the session that created the journal or in a reopened one, 3 and 10,000 bytes.
@@ -1085,7 +1227,7 @@ void owned_returned_durable(bool plain) {
 						++cuts;
 						try {
 							const auto kept = recovered_after_power_loss(killed, draw, kill * 7919 + draw);
-							check(plain ? prefix_of(kept, returned) || prefix_of(returned, kept) : prefix_of(returned, kept),
+							check(prefix_of(returned, kept),
 								"R2 after a power cut keeps every batch R1 returned " + shown(returned) + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
 						} catch (const std::exception& error) { check(false, "R2 threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
 					}
@@ -1100,8 +1242,8 @@ void owned_returned_durable(bool plain) {
 // begin_append then finish_append, and a fence while one of its writes is in flight. An append
 // dropped unsettled leaves them to the next recovery, which writes them again. Each runs a
 // 10,000-byte batch whose barrier fails with its pages kept clean, then checks by value: the
-// file's size, the same-boot reopen, and an append after it surviving a power loss (a prefix in
-// plain).
+// file's size, the same-boot reopen, and an append after it surviving a power loss (plain: the
+// reopen's batches, or with it).
 void owned_fence_paths(bool plain) {
 	const auto base = [&] { auto disk = settled_disk(plain); { Owned x(disk, true); x.append("t-1"); } fl::io(disk).flush_device(); return disk; }();
 	const auto acknowledged_end = base.view("own/" + owned_data).size();
@@ -1117,7 +1259,7 @@ void owned_fence_paths(bool plain) {
 			{ Owned y(disk, false); check(y.recovered.batches == reopened, "a same-boot reopen recovers " + shown(reopened) + ", got " + shown(y.recovered.batches) + ": " + at); y.append("t-3"); }
 			for (std::size_t draw = 0; draw < draws; ++draw) {
 				const auto kept_batches = recovered_after_power_loss(disk, draw, draw);
-				check(plain ? prefix_of(kept_batches, after) : kept_batches == after, "a power loss after the reopened append keeps " + shown(after) + ", got " + shown(kept_batches) + ": " + at + ", draw " + std::to_string(draw));
+				check(kept_batches == after || (plain && kept_batches == reopened), "a power loss after the reopened append keeps " + shown(after) + std::string(plain ? " or " + shown(reopened) : "") + ", got " + shown(kept_batches) + ": " + at + ", draw " + std::to_string(draw));
 			}
 		} catch (const std::exception& error) { check(false, "the reopen threw " + std::string(error.what()) + ": " + at); }
 	};
@@ -1178,24 +1320,30 @@ void owned_fence_paths(bool plain) {
 }
 // O4: each append adds one sync, its barrier, and no mutation but its writes, through the Store,
 // the Journal and the completion-driven mutation; in full mode that one barrier makes it durable.
-// A session's first append after a recovery that kept a batch takes one too (D217).
+// A session's first append after a recovery that kept a batch takes one too (D217); the first
+// after a recovery that reported a torn tail takes two, its cut's sync and its barrier, and its
+// cut, a truncate (D218), through each of the four paths.
 void owned_barrier(bool plain) {
 	auto disk = settled_disk(plain);
 	const std::vector<std::string> batches{"", "x-1", std::string(150000, 'b')};  // the last takes three writes
-	const auto counted = [&](const std::string& what, const std::function<void()>& append) {
-		constexpr std::uint64_t barriers = 1;
-		const auto syncs = disk.syncs(), files = disk.operations(fl::op::sync), writes = disk.operations(fl::op::write), mutations = disk.mutations();
+	const auto counted_on = [](fl::filesystem& on, const std::string& what, std::uint64_t barriers, std::uint64_t truncates, const std::function<void()>& append) {
+		const auto syncs = on.syncs(), files = on.operations(fl::op::sync), writes = on.operations(fl::op::write), cut = on.operations(fl::op::truncate), mutations = on.mutations();
 		append();
-		const auto wrote = disk.operations(fl::op::write) - writes;
-		check(disk.syncs() - syncs == barriers && disk.operations(fl::op::sync) - files == barriers, what + ": " + std::to_string(barriers) + " barriers, " + std::to_string(disk.syncs() - syncs) + " syncs");
-		check(wrote >= 1 && disk.mutations() - mutations == wrote + barriers, what + ": its writes and the barriers, " + std::to_string(disk.mutations() - mutations) + " mutations");
+		const auto wrote = on.operations(fl::op::write) - writes;
+		check(on.syncs() - syncs == barriers && on.operations(fl::op::sync) - files == barriers, what + ": " + std::to_string(barriers) + " barriers, " + std::to_string(on.syncs() - syncs) + " syncs");
+		check(on.operations(fl::op::truncate) - cut == truncates, what + ": " + std::to_string(truncates) + " truncates, " + std::to_string(on.operations(fl::op::truncate) - cut));
+		check(wrote >= 1 && on.mutations() - mutations == wrote + barriers + truncates, what + ": its writes, the truncates and the barriers, " + std::to_string(on.mutations() - mutations) + " mutations");
 	};
+	const auto counted = [&](const std::string& what, const std::function<void()>& append) { counted_on(disk, what, 1, 0, append); };
 	std::vector<std::string> recovered;
 	const auto replay = [&](std::uint64_t, std::string_view bytes) { recovered.emplace_back(bytes); };
 	{
 		Owned x(disk, true);
 		for (const auto& batch : batches) { counted("Store::append of " + std::to_string(batch.size()) + " bytes", [&] { x.append(batch); }); }
 	}
+	// A torn tail past the batches: 100 zero bytes, no header.
+	auto torn = disk.snapshot();
+	{ auto file = directory(torn, "own")->open_existing(owned_data); file->write_at(file->size(), std::string(100, '\0')); file->sync(); }
 	{
 		j::Journal journal(directory(disk, "own"));
 		journal.recover(replay);
@@ -1208,6 +1356,27 @@ void owned_barrier(bool plain) {
 		for (const auto& batch : batches) {
 			counted("Journal::begin_append of " + std::to_string(batch.size()) + " bytes", [&] { auto operation = journal.begin_append(batch); j::drive_synchronously(*operation); journal.finish_append(operation); });
 		}
+	}
+	// After a recovery that reported the tail, through each path: the first append two barriers
+	// and the cut, the next one barrier.
+	using Path = std::function<void(Owned*, j::Journal*, const std::string&)>;
+	for (const auto& [path, run] : std::vector<std::pair<std::string, Path>>{
+			{"Store::append", [](Owned* x, j::Journal*, const std::string& batch) { x->append(batch); }},
+			{"Store::begin_append", [](Owned* x, j::Journal*, const std::string& batch) {
+				auto operation = x->store.begin_append(std::move(*x->store.reserve_append(j::AdmissionClass::Normal, batch.size())), batch); j::drive_synchronously(*operation); operation->result(); }},
+			{"Journal::append_batch", [](Owned*, j::Journal* journal, const std::string& batch) { journal->append_batch(batch); }},
+			{"Journal::begin_append", [](Owned*, j::Journal* journal, const std::string& batch) {
+				auto operation = journal->begin_append(batch); j::drive_synchronously(*operation); journal->finish_append(operation); }}}) {
+		auto tail = torn.snapshot();
+		const bool store_path = path.starts_with("Store");
+		std::optional<Owned> x; std::optional<j::Journal> journal;
+		j::Truncation reported;
+		if (store_path) { x.emplace(tail, false); reported = x->truncated; }
+		else { journal.emplace(directory(tail, "own")); reported = journal->recover([](std::uint64_t, std::string_view) {}).truncated; }
+		check(reported == j::Truncation{100, 0}, path + ": the recovery reports the 100-byte tail");
+		Owned* owned = x ? &*x : nullptr; j::Journal* raw = journal ? &*journal : nullptr;
+		counted_on(tail, path + ", the first append after a reported tail", 2, 1, [&] { run(owned, raw, "x-2"); });
+		counted_on(tail, path + ", the next append", 1, 0, [&] { run(owned, raw, "x-3"); });
 	}
 	if (!plain) { disk.crash(1, {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old}); }
 	recovered.clear();
@@ -1245,7 +1414,7 @@ int main(int argc, char** argv) {
 		{"transition", transition}, {"block", block}, {"bounds", bounds}, {"lose", lose}, {"open_killed", open_killed}, {"killed_checkpoint", killed_checkpoint},
 		{"killed_reclaim", killed_reclaim}, {"served_checkpoint", served_checkpoint}, {"served_append", served_append}, {"served_close", served_close},
 		{"served_found", served_found}, {"served_owned", served_owned}, {"checkpoint", checkpoint}, {"sealed", sealed}, {"staged", staged}, {"segment", segment}, {"reclaim", reclaim},
-		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_barrier", owned_barrier}, {"owned_tail", owned_tail}, {"owned_killed_report", owned_killed_report}, {"owned_failed_barrier", owned_failed_barrier}, {"owned_recovery_fails", owned_recovery_fails}, {"owned_returned_durable", owned_returned_durable}, {"owned_fence_paths", owned_fence_paths}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
+		{"owned_create", owned_create}, {"owned_append", owned_append}, {"owned_barrier", owned_barrier}, {"owned_tail", owned_tail}, {"owned_killed_report", owned_killed_report}, {"owned_first_append", owned_first_append}, {"owned_failed_barrier", owned_failed_barrier}, {"owned_recovery_fails", owned_recovery_fails}, {"owned_returned_durable", owned_returned_durable}, {"owned_fence_paths", owned_fence_paths}, {"owned_checkpoint", owned_checkpoint}, {"owned_reclaim", owned_reclaim}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		for (const bool plain : {true, false}) {
