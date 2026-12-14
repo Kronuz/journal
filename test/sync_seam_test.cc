@@ -179,7 +179,7 @@ void turn_flush() {
 }
 
 // A journal's creation syncs its header through the seam, and an append its batch through the
-// data seam; recovering a torn tail reports it, writes nothing, and ends with the data file's
+// data seam; recovering a torn tail reports it, cuts nothing, and ends with the data file's
 // barrier through the data seam once (docs/mechanisms/append.md).
 void journal_tail() {
 	fl::filesystem disk;

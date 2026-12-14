@@ -15,7 +15,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   (`F_FULLFSYNC` in full mode, `F_BARRIERFSYNC` in macOS plain mode, `fdatasync` on Linux) where it
   also published a manifest naming the batch (a pending file, an ordering point, a rename and a
   directory sync). Recovery reads whole batches from the generation's start and reports the torn
-  tail, writing nothing; the session's first append cuts it. A batch header that verifies past a
+  tail, cutting nothing; the session's first append cuts it. A batch header that verifies past a
   damaged batch makes it `Corruption`. Damage confined to
   the last batch, or a file cut short, now reads as that torn tail instead of `Corruption`
   ([docs/mechanisms/append.md](docs/mechanisms/append.md)).
@@ -24,9 +24,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   Every recovery reports it until an append succeeds.
 - An append whose barrier fails fences the journal: every later append is refused until a
   recovery reopens it, and the failed batch's outcome is indeterminate. The fence truncates the
-  data file to the last acknowledged batch and syncs it, and a session's first append writes the
-  last batch its recovery kept again under a barrier of its own, so pages a failed `fdatasync` left
-  clean and never written (Linux) cannot cost a batch acknowledged after the reopen.
+  data file to the last acknowledged batch and syncs it, and a recovery writes the last batch it
+  kept again, in place, before its `SyncData`, so what it returns is durable and pages a failed
+  `fdatasync` left clean and never written (Linux) cannot cost a returned or acknowledged batch. On
+  a full copy-on-write disk that rewrite fails the open with `ENOSPC`.
 - Format: the owned manifest names its generation's start, not its last batch, and a batch
   header's CRC also covers the data file header's CRC and the batch's offset. No reader for the
   older layout (greenfield).

@@ -77,8 +77,8 @@ mode and the cut that leaves the record naming a missing or torn file.
 |---|---|---|---|---|
 | O1 | A manifest, by create (journal.h:228) or checkpoint (`CheckpointMutation`) | its bytes; the generation file and its start, the artifacts; the create's, the lock | `PublicationSteps`: `Sync` of the pending manifest, `Replace`, `DirectorySync` (mutation.h:56-66); the data, generation and artifact syncs before it. The create reserves `manifest` empty and syncs the directory before it publishes | plain: the rename kept over the manifest's torn bytes, or over a batch's or the generation's unpushed bytes: the journal does not recover. Both modes: a create cut after its reservation keeps an empty `manifest`, or one without the lock: the directory neither recovers nor takes a create (the review's R5) |
 | O2 | Superseded files reclaimed (`start_reclaim`, `ReclaimMutation`) | removes the old generation and artifacts | none: the removals follow the manifest's `DirectorySync` | plain: the removals kept, the new manifest's rename dropped: the old manifest names removed files |
-| O3 | The open's seal of what it read (`recover`) | what a dead process renamed, and the batch it wrote and never synced | the data file's `SyncData`, then `sync_directory`; no write or truncate ([append](append.md), step 5) | safe once O2 is: nothing removes before O2's ordering point |
-| O4 | A batch (`AppendMutation`) | itself and the batches before it | its writes, then one `SyncData`: durable in full mode and on Linux; in macOS plain mode `F_BARRIERFSYNC`, ordered ahead of the next append's write. A session's first append first cuts the tail recovery reported and writes the last batch kept again, under a `SyncData` of its own. Recovery accepts it only whole ([append](append.md)) | safe |
+| O3 | The open's seal of what it read (`recover`) | what a dead process renamed, and the batch it wrote and never synced | the last batch kept written again in place, the data file's `SyncData`, then `sync_directory`; no truncate ([append](append.md), steps 5 and 6) | safe once O2 is: nothing removes before O2's ordering point |
+| O4 | A batch (`AppendMutation`) | itself and the batches before it | its writes, then one `SyncData`: durable in full mode and on Linux; in macOS plain mode `F_BARRIERFSYNC`, ordered ahead of the next append's write. A session's first append first cuts the tail recovery reported. Recovery accepts it only whole ([append](append.md)) | safe |
 
 ## The fixes
 
@@ -231,9 +231,10 @@ What a new group (`layout_new`, `transition`) may recover, per mode:
 | `owned_append` | O4 | an owned journal's appends: an empty batch, one spanning sectors, a small one; then an append after the recovery |
 | `owned_barrier` | O4 | one sync per append, by faultfs's counters, through the Store, the Journal and the mutation |
 | `owned_tail` | O4 | the tail rule's images: torn, damaged, and a payload holding a batch's bytes ([append](append.md)) |
-| `owned_killed_report` | O3, O4 | the torn tail reported until the first append cuts it: a reader-only open writes nothing; a killed recovery, and the first append killed or cut by power at each mutation |
+| `owned_killed_report` | O3, O4 | the torn tail reported until the first append cuts it: a reader-only open rewrites its last batch in place and cuts nothing; a recovery killed or cut by power, and the first append killed or cut by power at each mutation |
 | `owned_failed_barrier` | O4 | a failed barrier's outcomes (bytes dropped, pages kept clean, ran then failed), killed at each mutation of the append and its fence; the same-boot reopen and the append after it |
-| `owned_recovery_fails` | O3, O4 | after a failed barrier kept t-2's pages clean, the same-boot recovery's barrier fails (kept clean, dropped, ran then failed), or its first append's rewrite or rewrite barrier does: the next recovery's batches and report, and an append after it |
+| `owned_recovery_fails` | O3, O4 | after a failed barrier kept t-2's pages clean, the same-boot recovery's barrier fails (kept clean, dropped, ran then failed), or its rewrite does, or its first append fails: the next recovery's batches and report, and an append after it |
+| `owned_returned_durable` | O3 | every batch a recovery returned survives a power cut before any append, per failed-barrier outcome and kill point (D217) |
 | `owned_fence_paths` | O4 | every way an owned append ends unacknowledged: the fence cuts its bytes, once nothing of it is in flight |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |

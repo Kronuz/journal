@@ -41,7 +41,7 @@ becomes an empty store silently.
 `recover(callback)` hands complete batches to the callback one at a time, each view
 expiring when the callback returns. The callback builds unpublished state, usable only
 once recovery succeeds. The first batch that is not whole ends the log: the torn tail of the
-append in flight, reported and left until the session's first append cuts it (recovery writes
+append in flight, reported and left until the session's first append cuts it (recovery cuts
 nothing), unless a batch header verifies after it: then it is
 damage, and recovery fails closed. Damage in the manifest or the data file's header fails
 closed too; damage confined to the last batch, or a file cut short, reads as the torn tail.
@@ -49,9 +49,9 @@ closed too; damage confined to the last batch, or a file cut short, reads as the
 Every uncertain I/O or callback failure **fences** the journal until a fresh instance
 recovers; the owner lock stays held while fenced. A failed append has an unknown outcome,
 so callers need application-level idempotency. The fence of an owned append cuts the data
-file back to the last acknowledged batch, durably, and a session's first append writes the
-last batch its recovery kept again under its own barrier, so a failed barrier never costs an
-acknowledged batch
+file back to the last acknowledged batch, durably, and a recovery writes the last batch it
+kept again before its barrier, so a failed barrier never costs a returned or acknowledged
+batch
 ([append.md](docs/mechanisms/append.md), "A failed barrier"). Related changes (a term and vote update,
 a suffix replacement) belong in one batch; replacing an uncommitted Raft suffix appends a
 new operation and never deletes acknowledged history.
