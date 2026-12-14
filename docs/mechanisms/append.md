@@ -227,15 +227,16 @@ The rows of [record-order](record-order.md) this changes:
 - `journal_record_order_owned_failed_barrier_{plain,full}`: the failed-barrier table, row by row,
   for a 3-byte `t-2` and a 10,000-byte one that spans pages the next append never writes. Per
   barrier outcome (succeeded; failed with its bytes dropped, its pages kept clean, or after it
-  ran): the whole append, the session's first (t-1's rewrite and its barrier, then t-2's writes
-  and barrier; a failed one adds the fence's truncate and sync, leaves the data file at t-1's end,
-  the store fenced and a later append refused with no mutation); then the process killed after
-  each mutation of the append and its fence, and from each kill, by value: a power loss under the
-  twelve draws; the same-boot reopen (what the page cache holds) and an append after it, the power
-  cut after each of their mutations (the append's rewrite included) under every draw, each
-  recovering what the kill's power loss would or what was acknowledged, then appending in place;
-  and the reopen killed after each of its mutations, a second reopen returning the same and an
-  append after it surviving a power loss (a prefix in plain mode).
+  ran), t-2 appended in the session that created the journal and acknowledged t-1: the whole
+  append (a failed one is its writes, the barrier, the fence's truncate and sync, the data file at
+  t-1's end, the store fenced and a later append refused with no mutation); then the process
+  killed after each mutation of the append and its fence, and from each kill, by value: a power
+  loss under the twelve draws; the same-boot reopen (what the page cache holds) and its first
+  append, the power cut after each of their mutations (that append's rewrite of the batch kept
+  and its barrier included) under every draw, each recovering what the kill's power loss would
+  or what was acknowledged, then appending in place; and the reopen killed after each of its
+  mutations, a second reopen returning the same and an append after it surviving a power loss (a
+  prefix in plain mode).
 - `journal_record_order_owned_fence_paths_{plain,full}`: every way an owned append ends
   unacknowledged, each with a 10,000-byte batch whose barrier fails with its pages kept clean:
   `Store::append`, `Store::begin_append`, `Journal::append_batch`, `begin_append` then
