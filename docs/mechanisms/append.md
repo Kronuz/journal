@@ -59,8 +59,11 @@ The owned manifest's frontier is its generation's start: `offset` the file heade
    (`Truncation`) holds the tail's bytes and the batches among them whose header verified, at most
    one (a torn or damaged batch; zero when only zeros or a header's prefix were there). The
    session's first append cuts it ("The first append"), so every recovery until the session's
-   first append starts reports the same tail, a killed recovery included; a first append that
-   made its cut and then died loses the report ("The first append"). A clean reopen reports zero. Every
+   first append starts reports the same tail, a killed recovery included, with two exceptions: a
+   checkpoint published before any append starts a new generation, and the next recovery reports
+   zero; and a tail on pages a failed barrier kept clean never reaches the disk, so after a power
+   cut the next recovery reports what the disk kept of it (R16). A first append that made its
+   cut and then died loses the report ("The first append"). A clean reopen reports zero. Every
    later frontier of the session keeps the report; a create and a shared group report zero (a
    group's batches are in the host's turn log).
 5. Recovery ends with the data file's `SyncData`: the batch a killed process wrote and never
@@ -121,7 +124,7 @@ mode and Linux), the bytes past the batches read back as the new batch's sectors
 plain mode the cut's barrier orders it ahead of the batch's writes, so a power cut keeps them only
 with the cut. The batches recovery returned are already durable (its rewrite and device flush), so
 nothing else is synced. A checkpoint published before any append starts a new generation: nothing
-is left to cut. A cut, or its sync, that fails fences the store as any failed append does.
+is left to cut, and the next recovery reports nothing. A cut, or its sync, that fails fences the store as any failed append does.
 
 What the next recovery returns, with B the whole batches recovery R1 returned, X the torn batch it
 reported (1,024 bytes, its header and half its payload durable) and t-3 the first append's batch,
@@ -132,7 +135,7 @@ whose payload extends X's or does not (the same values either way; "killed" keep
 |---|---|---|---|---|
 | X reported | before the cut | B / X's tail | B / X's tail | B / X's tail |
 | X reported | after the cut, before its sync | B / nothing | B; past it, X's sectors or zeros (the cut, at a size between) | the same |
-| X reported | after the cut's sync, before t-3's writes | B / nothing | B / nothing | B / nothing, or X's tail (the cut ordered, not persisted) |
+| X reported | after the cut's sync, before t-3's writes | B / nothing | B / nothing | B; past it, nothing, or X's sectors or zeros at a size between (the cut ordered, not persisted) |
 | X reported | t-3's header written, not its payload (or a write torn) | B / the header: 24 bytes, 1 batch | B; past it, t-3's sectors or zeros | the same, or X's sectors or zeros and nothing of t-3 |
 | X reported | after t-3's writes, before its barrier | B and t-3 / nothing | B, or B and t-3; never X whole | the same |
 | X reported | after t-3's barrier returned | B and t-3 / nothing | B and t-3 | B, or B and t-3 |
@@ -273,12 +276,17 @@ The rows of [record-order](record-order.md) this changes:
   killed after each mutation, the next recovery's batches and report by value; cut by power
   there under 240 seeds (the twelve draws in turn): R1's batches always, X never whole, t-3 only
   once written (in full mode always once acknowledged), and the bytes past R1's batches sector by
-  sector as the table says (X's before the cut, X's or zeros before its sync, then t-3's or
-  zeros, or in plain mode X's or zeros, nothing of t-3, while the cut's epoch is lost), then an append after it recovering
-  in place. Then the cut failing and its sync failing (bytes dropped, pages kept clean, after it
-  ran): the append throws `EIO` before any write and fences; the same-boot recovery returns R1's
-  batches and reports the tail (the cut undone) or nothing, by value; an append after it survives
-  a power loss.
+  sector as the table says (X's before the cut, X's or zeros before its sync, nothing once it is
+  synced and before t-3's writes, then t-3's or zeros; in plain mode also X's or zeros and nothing
+  of t-3 while the cut's epoch is lost), the report those bytes make (their
+  size, and a batch if a header verifies there; nothing with t-3), then an append after it
+  recovering in place. Then the cut failing (before or after its effect) and its sync failing
+  (bytes dropped, pages kept clean, after it ran), through `Store::append`,
+  `Store::begin_append`, `Journal::append_batch` and `Journal::begin_append`: the append throws
+  `EIO` before any write and fences, and a later one is refused with no mutation; a power loss
+  right after returns R1's batches; the same-boot recovery returns them and reports the tail (the
+  cut undone) or nothing, by value, and a power loss keeps both; an append after it survives a
+  power loss.
 - `journal_record_order_owned_failed_barrier_{plain,full}`: the failed-barrier table, row by row,
   for a 3-byte `t-2` and a 10,000-byte one that spans pages the next append never writes. Per
   barrier outcome (succeeded; failed with its bytes dropped, its pages kept clean, or after it
@@ -305,7 +313,8 @@ The rows of [record-order](record-order.md) this changes:
   (succeeded; failed with its bytes dropped, its pages kept clean, or after it ran), appended in
   the session that created the journal or in a reopened one, 3 and 10,000 bytes, the process
   killed after each mutation of the append and its fence: a recovery R1, a power cut under the
-  twelve draws, a recovery R2; every batch R1 returned is in R2, in both modes (D218).
+  twelve draws, a recovery R2; R2 returns exactly R1's batches and report, in both modes (D218),
+  so a batch R1 did not return, such as one a fence cut, never comes back.
 - `journal_record_order_owned_fence_paths_{plain,full}`: every way an owned append ends
   unacknowledged, each with a 10,000-byte batch whose barrier fails with its pages kept clean:
   `Store::append`, `Store::begin_append`, `Journal::append_batch`, `begin_append` then

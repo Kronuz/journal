@@ -25,7 +25,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   ([docs/mechanisms/append.md](docs/mechanisms/append.md)).
 - Added `Frontier::truncated` (`Truncation`): the torn tail the owned recovery found past the last
   whole batch, its bytes and the batches among them whose header verified; zero on a clean reopen.
-  Every recovery reports it until the session's first append starts.
+  Every recovery reports it until the session's first append starts, except after a checkpoint
+  (a new generation, nothing to report) or a power cut that lost a tail kept on clean pages by a
+  failed barrier (it reports what the disk kept); see "The first append" in
+  [docs/mechanisms/append.md](docs/mechanisms/append.md).
 - An append whose barrier fails fences the journal: every later append is refused until a
   recovery reopens it, and the failed batch's outcome is indeterminate. The fence truncates the
   data file to the last acknowledged batch and syncs it, and a recovery writes the last batch it

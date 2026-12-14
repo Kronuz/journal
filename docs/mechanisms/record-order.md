@@ -232,10 +232,10 @@ What a new group (`layout_new`, `transition`) may recover, per mode:
 | `owned_barrier` | O4 | one sync per append, by faultfs's counters, through the Store, the Journal and the mutation; two (the cut's and its own) and one truncate for the first append after a reported tail, through each path (D218) |
 | `owned_tail` | O4 | the tail rule's images: torn, damaged, and a payload holding a batch's bytes ([append](append.md)) |
 | `owned_killed_report` | O3, O4 | the torn tail reported until the first append cuts it: a reader-only open rewrites its last batch in place and cuts nothing; a recovery killed or cut by power, and the first append killed or cut by power at each mutation |
-| `owned_first_append` | O3, O4 | the first append after a reported torn tail (or none), its payload extending the torn batch or not, killed or cut by power at each mutation: the recovery's batches always, the torn batch never whole, the bytes past them sector by sector; the cut or its sync failing (D218, R12) |
+| `owned_first_append` | O3, O4 | the first append after a reported torn tail (or none), its payload extending the torn batch or not, killed or cut by power at each mutation: the recovery's batches always, the torn batch never whole, the bytes past them sector by sector and the report they make; the cut or its sync failing, before or after its effect, through each append path (D218, R12) |
 | `owned_failed_barrier` | O4 | a failed barrier's outcomes (bytes dropped, pages kept clean, ran then failed), killed at each mutation of the append and its fence; the same-boot reopen and the append after it |
 | `owned_recovery_fails` | O3, O4 | after a failed barrier kept t-2's pages clean, the same-boot recovery's barrier fails (kept clean, dropped, ran then failed), or its rewrite does, or its first append fails: the next recovery's batches and report, and an append after it |
-| `owned_returned_durable` | O3 | every batch a recovery returned survives a power cut before any append, per failed-barrier outcome and kill point (D217) |
+| `owned_returned_durable` | O3 | exactly the batches and report a recovery returned survive a power cut before any append, per failed-barrier outcome and kill point (D217) |
 | `owned_fence_paths` | O4 | every way an owned append ends unacknowledged: the fence cuts its bytes, once nothing of it is in flight |
 | `owned_checkpoint` | O1 | an owned journal's checkpoint |
 | `owned_reclaim` | O2 | an owned checkpoint, then its reclaim |
