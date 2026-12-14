@@ -131,7 +131,7 @@ public:
 	bool mutation_pending() const noexcept { return owner_->mutation_active; }
 	// Trusted owning host: uncertainty outside a Journal method must fence
 	// escaped readers and capabilities from the same storage session too.
-	void fence_storage() noexcept { owner_->failed = true; ready_ = false; }
+	void fence_storage() noexcept { owner_->failed = true; ready_ = false; discard_unacknowledged(); }
 	Frontier frontier() const { available(); return frontier_; }
 	// Plans live beside the format encoder. Peak includes simultaneous
 	// temporary names/bytes; successful settlement credits only removed names.
@@ -323,13 +323,14 @@ public:
 			// Whole batches from the generation's start; the first that is not whole ends the log,
 			// unless a later header verifies where it lies (docs/mechanisms/append.md, "Recovery").
 			const auto seal = checksum_at_end(expected_header);
-			std::string batch;
+			std::string batch, last;
+			std::uint64_t last_offset = frontier_.offset;
 			for (;;) {
 				const auto end = read_batch(*data_, size, seal, frontier_.offset, frontier_.sequence, batch);
 				if (!end) { break; }
 				// This view expires when the callback returns.
 				replay(frontier_.sequence + 1, std::string_view(batch));
-				frontier_.offset = end; ++frontier_.sequence;
+				last_offset = frontier_.offset; frontier_.offset = end; ++frontier_.sequence; batch.swap(last);
 			}
 			if (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption("a damaged batch before a later one"); }
 			if (size > frontier_.offset) {
@@ -341,6 +342,12 @@ public:
 				}
 				frontier_.truncated = {size - frontier_.offset, batches};
 				data_->truncate(frontier_.offset);
+			}
+			// The last batch kept is written again, so the barrier below makes it durable even where a
+			// failed barrier left its pages readable and never written (append.md, "A failed barrier").
+			if (frontier_.sequence != frontier_.base_sequence) {
+				write_all(*data_, last_offset, batch_header(seal, last_offset, frontier_.sequence, last));
+				write_all(*data_, last_offset + batch_header_size, last);
 			}
 			// What a killed process wrote and never synced, read back whole and replayed, reaches
 			// the device (in plain mode, ahead of the next append) before the consumer acts on it.
@@ -356,7 +363,7 @@ public:
 	Frontier append_batch(std::string_view batch) {
 		auto operation = start_append(batch, false);
 		try { drive_synchronously(*operation); return finish_append(operation); }
-		catch (...) { owner_->failed = true; ready_ = false; throw; }
+		catch (...) { fence_storage(); throw; }
 	}
 	// The completion driver retains the returned operation through every submitted
 	// primitive. No mutation can interleave until finish_append settles it.
@@ -364,12 +371,13 @@ public:
 		return start_append(batch, true);
 	}
 	Frontier finish_append(const std::shared_ptr<AppendMutation>& operation) {
-		available();
 		if (!operation || operation != append_operation_.lock() || !append_target_) {
-			throw std::invalid_argument("foreign or settled append operation");
+			available(); throw std::invalid_argument("foreign or settled append operation");
 		}
-		operation->result();
-		frontier_ = std::move(*append_target_); append_target_.reset();
+		if (!operation->done() || operation->in_flight()) { throw std::logic_error("append has not completed"); }
+		// An append that fails, or ends on a fenced journal, is not acknowledged: its bytes go.
+		try { available(); operation->result(); } catch (...) { fence_storage(); throw; }
+		frontier_ = std::move(*append_target_); append_target_.reset(); unacknowledged_ = false;
 		operation->settled(); append_operation_.reset(); return frontier_;
 	}
 	// A shared journal's append or checkpoint: hands its record, with the operation that
@@ -427,18 +435,22 @@ private:
 		Frontier next = frontier_;
 		++next.sequence;
 		next.offset += growth;
-		std::string header;
-		put32(header, batch_magic);
-		put32(header, static_cast<std::uint32_t>(batch.size()));
-		put64(header, next.sequence);
-		put32(header, crc32c(batch));
-		put32(header, batch_header_checksum(checksum_at_end(file_header(frontier_)), frontier_.offset, header));
+		auto header = batch_header(checksum_at_end(file_header(frontier_)), frontier_.offset, next.sequence, batch);
 		auto backend = io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {});
 		auto operation = std::shared_ptr<AppendMutation>(new AppendMutation(std::move(backend), owner_, data_,
 			frontier_.offset, std::move(header), std::string(batch),
 			{owner_->mutation_identity, owner_->mutation_sequence + 1, 1}));
-		append_target_ = std::move(next); append_operation_ = operation; ++owner_->mutation_sequence;
+		append_target_ = std::move(next); append_operation_ = operation; ++owner_->mutation_sequence; unacknowledged_ = true;
 		return operation;
+	}
+	// A fenced owned append's bytes leave the data file, durably, once none of its primitives is in
+	// flight: a failed barrier may leave them readable and never written (append.md, "A failed
+	// barrier"). Best effort: a failure here leaves them to recovery's rewrite of its last batch.
+	void discard_unacknowledged() noexcept {
+		if (!unacknowledged_) { return; }
+		if (const auto operation = append_operation_.lock(); operation && operation->in_flight()) { return; }
+		unacknowledged_ = false;
+		try { data_->truncate(frontier_.offset); detail::sync_data_file(io_, *data_); } catch (...) {}
 	}
 public:
 	Frontier publish_checkpoint(const PreparedArtifact& checkpoint, std::span<const PreparedArtifact> dependencies, std::uint64_t covered_sequence) {
@@ -714,6 +726,12 @@ private:
 		put32(bound, seal); put64(bound, offset); bound.append(fields.substr(0, batch_header_size - 4));
 		return crc32c(bound);
 	}
+	static std::string batch_header(std::uint32_t seal, std::uint64_t offset, std::uint64_t sequence, std::string_view payload) {
+		std::string header;
+		put32(header, batch_magic); put32(header, static_cast<std::uint32_t>(payload.size())); put64(header, sequence); put32(header, crc32c(payload));
+		put32(header, batch_header_checksum(seal, offset, header));
+		return header;
+	}
 	static bool header_verifies(std::uint32_t seal, std::uint64_t offset, std::string_view header) {
 		auto magic = header;
 		return get32(magic) == batch_magic && batch_header_checksum(seal, offset, header) == checksum_at_end(header);
@@ -854,6 +872,7 @@ private:
 	std::optional<CheckpointTarget> checkpoint_target_;
 	std::weak_ptr<AppendMutation> append_operation_;
 	std::optional<Frontier> append_target_;
+	bool unacknowledged_ = false;  // an owned append's bytes are in the data file, not yet acknowledged
 	Frontier frontier_;
 	std::shared_ptr<DirectoryCursor> reclaim_cursor_;
 	std::weak_ptr<ReclaimMutation> reclaim_job_;

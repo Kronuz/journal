@@ -47,7 +47,10 @@ closed too; damage confined to the last batch, or a file cut short, reads as the
 
 Every uncertain I/O or callback failure **fences** the journal until a fresh instance
 recovers; the owner lock stays held while fenced. A failed append has an unknown outcome,
-so callers need application-level idempotency. Related changes (a term and vote update,
+so callers need application-level idempotency. The fence of an owned append cuts the data
+file back to the last acknowledged batch, durably, and recovery writes its last batch again
+before its barrier, so a failed barrier never costs an acknowledged batch
+([append.md](docs/mechanisms/append.md), "A failed barrier"). Related changes (a term and vote update,
 a suffix replacement) belong in one batch; replacing an uncommitted Raft suffix appends a
 new operation and never deletes acknowledged history.
 

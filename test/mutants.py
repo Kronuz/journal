@@ -292,9 +292,22 @@ MUTANTS = {
     # The append keeps a second barrier, the directory sync that published the manifest naming its
     # batch (A3's fails-without).
     "append-second-barrier": ("include/journal/journal.h",
-        "\t\toperation->result();\n\t\tfrontier_ = std::move(*append_target_); append_target_.reset();",
-        "\t\toperation->result(); io_.sync_directory();\n\t\tfrontier_ = std::move(*append_target_); append_target_.reset();",
+        "\t\tfrontier_ = std::move(*append_target_); append_target_.reset(); unacknowledged_ = false;",
+        "\t\tio_.sync_directory(); frontier_ = std::move(*append_target_); append_target_.reset(); unacknowledged_ = false;",
         "journal_record_order_test", ["owned_barrier", "full"]),
+    # The fenced store keeps a failed append's bytes: a same-boot reopen replays it (D215, piece 1).
+    "fence-keeps-tail": ("include/journal/journal.h",
+        "\t\ttry { data_->truncate(frontier_.offset); detail::sync_data_file(io_, *data_); } catch (...) {}\n", "",
+        "journal_record_order_test", ["owned_failed_barrier", "full"]),
+    # The recovery does not write its last batch again: pages a failed barrier kept clean stay off
+    # the media under a later acknowledged append (D215, piece 2).
+    "recover-skips-rewrite": ("include/journal/journal.h",
+        "\t\t\tif (frontier_.sequence != frontier_.base_sequence) {\n\t\t\t\twrite_all(", "\t\t\tif (false) {\n\t\t\t\twrite_all(",
+        "journal_record_order_test", ["owned_failed_barrier", "full"]),
+    # The fence cuts the data file under a write in flight, which then lands past the cut.
+    "fence-cuts-in-flight": ("include/journal/journal.h",
+        "operation && operation->in_flight()) { return; }", "operation && false) { return; }",
+        "journal_record_order_test", ["owned_fence_paths", "full"]),
 }
 
 def build(name, flags):

@@ -60,7 +60,8 @@ The owned manifest's frontier is its generation's start: `offset` the file heade
    one (a torn or damaged batch; zero when only zeros or a header's prefix were there). A clean
    reopen reports zero. Every later frontier of the session keeps the report; a create and a
    shared group report zero (a group's batches are in the host's turn log).
-5. Recovery ends with the data file's `SyncData`, after the truncation if any: the batch a killed
+5. Recovery writes the last batch it keeps again, header and payload at its offset ("A failed
+   barrier", piece 2), then ends with the data file's `SyncData`, after the truncation if any: the batch a killed
    process wrote and never synced is read back whole and replayed, so it reaches the device (or,
    in plain mode, is ordered ahead of the next append) before the consumer acts on it
    ([recovery-sync](recovery-sync.md)), and a dropped truncation never leaves a torn tail after
@@ -94,28 +95,52 @@ reports both cut.
 An append whose barrier fails (`EIO`, before or after the call ran) throws and is not
 acknowledged, and the journal and its store are fenced: every later append is refused, writing
 nothing, until the store is reopened by a recovery (D214). The caller treats the error as an
-unknown outcome: which one it gets depends on what the failed sync left, and faultfs models the
-three a kernel can leave, each checked by value (`owned_failed_barrier`):
+unknown outcome. No acknowledged batch is lost after it (D215), by two pieces:
 
-| The failed sync | A same-boot recovery | A power loss before it |
-|---|---|---|
-| Failed before its effect and dropped the batch's unsynced bytes; reads see the durable ones (faultfs's default) | the batches before it, truncating nothing; the next append writes where the batch was | the batches before it |
-| Failed before its effect and left the pages readable, clean and not durable (Linux's writeback error, faultfs's `keep`) | replays the batch from the page cache, truncating nothing | the batches before it |
-| Ran, then failed | replays the batch | the batch too in full mode and on Linux; in macOS plain mode, with or without it |
+1. **The fence discards the append.** When an owned append ends unacknowledged (its barrier or a
+   write failed, or the journal was fenced while it was pending), the fence truncates the data
+   file to the last acknowledged batch's end and makes that durable with `SyncData`, once none of
+   the append's primitives is in flight (a write in flight lands first; the fence after its
+   completion cuts it). `Journal::fence_storage` does it, so `Store::append`,
+   `Store::begin_append`, `Journal::append_batch` and `finish_append` all reach it. It is best
+   effort: a failure there, or a process killed before it, leaves the bytes to piece 2.
+2. **Recovery writes its last batch again.** Before its barrier (step 5), recovery rewrites the
+   last whole batch it keeps, header and payload, at its offset, so the barrier writes every page
+   of it. On Linux a failed `fdatasync` leaves the batch's pages readable, clean and never written
+   (faultfs's `keep`), and reports the error once: a same-boot recovery then reads the batch back
+   whole and its own `fdatasync` returns 0 without writing them. Rewritten, they are dirty again
+   and the barrier writes them, before recovery accepts an append. Only the last batch can be in
+   that state: a failed barrier fences the journal, and a failed recovery barrier fails the
+   recovery, so every batch before the last had a barrier that returned.
 
-D214 accepts the kept-clean case's replay, as the turn log does (recovery-sync, L7): Linux does
-not report the consumed writeback error again, so the recovery's `SyncData` returns 0 with those
-pages never on the media, and nothing writes them unless a later write dirties them. A page the
-next append rewrites (the one holding the batch's end) becomes durable with it; a page it does
-not stays off the media. When the replayed batch spans such pages, a power loss after the next
-acknowledged append leaves the batch damaged before a whole one: `Corruption`, and the batches
-appended after the reopen are lost with it. The fenced store could close it by truncating the
-data file at its last acknowledged offset before it releases the file (the durability review's
-R4 option); it does not.
+Without piece 2, the next acknowledged append would make durable only the pages it writes; a
+replayed batch spanning pages it does not write stays off the media, and a power loss then leaves
+damage before a whole batch, `Corruption`, losing the batches acknowledged after the reopen.
+
+What recovery returns, per barrier outcome and crash point, with t-1 acknowledged and t-2 the
+batch whose barrier ran (full mode and Linux; macOS plain mode keeps a prefix of what it ordered,
+so any row's power loss may also keep less, or a state the kill left: sync-mode.md):
+
+| Barrier | Pages of t-2 after it | Killed before the fence's truncate: same-boot recovery / power loss | After the truncate, before its sync | After the fence |
+|---|---|---|---|---|
+| Succeeded (acknowledged) | durable | {t-1, t-2} / {t-1, t-2} | no fence | no fence |
+| Failed before its effect, bytes dropped (faultfs's default) | reads see the durable bytes | {t-1} / {t-1} | {t-1} / {t-1} | {t-1} / {t-1} |
+| Failed before its effect, pages kept clean (Linux's writeback error) | readable, clean, not durable | {t-1, t-2}, rewritten and synced / {t-1} | {t-1} / {t-1} | {t-1} / {t-1} |
+| Ran, then failed | durable | {t-1, t-2} / {t-1, t-2} | {t-1} / {t-1} or {t-1, t-2} | {t-1} / {t-1} |
+
+A kill during the append's writes, before the barrier, leaves t-2 dirty or torn: the same-boot
+recovery replays it whole (and its barrier makes it durable) or truncates it, and a power loss
+keeps it or not. A power cut during the same-boot recovery, its rewrite included, recovers what the
+kill's power loss would, or what that recovery returned: the rewrite writes the bytes it read, so
+a sector it tears holds them old or new, and t-2 is whole or reads as the torn tail. A kill during
+it leaves the page cache as it was, and the next recovery returns the same. Once a recovery
+returned, a power loss keeps what it returned, and every append it acknowledged after it.
 
 The scan reads the tail once: after a crash, the append in flight (at most the batch bound); after
 a clean close, nothing. Each offset costs a 4-byte magic compare, and a CRC only where the magic
-matches.
+matches. The rewrite writes the last batch once, at most the batch bound, under the barrier
+recovery already makes; an append pays nothing for it, and a failed one pays one truncate and one
+`SyncData`.
 
 ## The record order
 
@@ -124,7 +149,7 @@ The rows of [record-order](record-order.md) this changes:
 | # | Record | Names | Before | After |
 |---|---|---|---|---|
 | O1 | A manifest, by create or checkpoint | its bytes; the generation file, the artifacts; the create's, the lock | also by append, naming the data file's batches | by create and checkpoint only; it names the generation's start, not its batches |
-| O3 | The open's seal of what it read | what a dead process renamed, and a batch it wrote and never synced | `sync_directory`; the data file synced only after a truncation | the data file's `SyncData` always (step 5), then `sync_directory` |
+| O3 | The open's seal of what it read | what a dead process renamed, and a batch it wrote and never synced | `sync_directory`; the data file synced only after a truncation | the last batch written again, the data file's `SyncData` always (step 5), then `sync_directory` |
 | O4 | A batch (`AppendMutation`, new row) | itself, and the batches before it | (the manifest of O1 named it) | its writes, then the barrier; recovery accepts it only whole. Safe: full mode and Linux make it durable at the barrier; macOS plain orders it ahead of the next append, so a cut keeps a prefix |
 
 ## Tests
@@ -148,13 +173,24 @@ The rows of [record-order](record-order.md) this changes:
   so does damage before a lost header (t-2 damaged, t-3's header zeroed: `{t-1}`, 2,048 bytes and
   1 batch reported). Each image checks the reported `Truncation` by value, and the clean reopen
   after an append reports zero.
-- `journal_record_order_owned_failed_barrier_{plain,full}`: an append's sync fails with `EIO` in
-  each of faultfs's three outcomes (the bytes dropped, the pages kept clean, the call ran then
-  failed): the append throws, the store is fenced, a later append is refused with no mutation and
-  the file's bytes unchanged. By value, per outcome: a power loss recovers `{t-1}` (dropped, kept
-  clean), `{t-1, t-2}` (ran, full mode) or either (ran, plain mode); a same-boot reopen recovers
-  `{t-1}` (dropped) or `{t-1, t-2}` (kept clean, ran), truncating nothing, and appends `t-3` after
-  it; a power loss then keeps all of that in full mode and a prefix of it in plain mode.
+- `journal_record_order_owned_failed_barrier_{plain,full}`: the failed-barrier table, row by row,
+  for a 3-byte `t-2` and a 10,000-byte one that spans pages the next append never writes. Per
+  barrier outcome (succeeded; failed with its bytes dropped, its pages kept clean, or after it
+  ran): the whole append (a failed one is its writes, the barrier, the fence's truncate and sync,
+  the data file at t-1's end, the store fenced and a later append refused with no mutation); then
+  the process killed after each mutation of the append and its fence, and from each kill, by
+  value: a power loss under the twelve draws; the same-boot reopen (what the page cache holds) and
+  an append after it, the power cut after each of their mutations (the rewrite's included) under
+  every draw, each recovering what the kill's power loss would or what was acknowledged, then
+  appending in place; and the reopen killed after each of its mutations, a second reopen
+  returning the same and an append after it surviving a power loss (a prefix in plain mode).
+- `journal_record_order_owned_fence_paths_{plain,full}`: every way an owned append ends
+  unacknowledged, each with a 10,000-byte batch whose barrier fails with its pages kept clean:
+  `Store::append`, `Store::begin_append`, `Journal::append_batch`, `begin_append` then
+  `finish_append`, and a fence while the header's write is in flight (the write lands, and the
+  fence after its completion cuts it) leave the data file at t-1's end and a same-boot reopen
+  `{t-1}`; an append dropped unsettled leaves its bytes, and the reopen replays and rewrites them.
+  Each then appends `t-3`, and a power loss keeps all of it in full mode, a prefix in plain.
 - `journal_journal` (`corruption`): over two batches, every flipped byte of the manifest, the
   data file header and the first batch fails closed; every flipped byte of the last batch, and
   every truncation past the file header, recovers the whole batches before it, truncated, and
@@ -174,7 +210,10 @@ The rows of [record-order](record-order.md) this changes:
   `owned_tail`. `recover-at-manifest` reverts the recovery rule (recovery stops at the manifest's
   frontier and truncates the batches after it): `owned_append` fails at it, the rule's
   fails-without. `append-second-barrier` keeps the directory sync that published the manifest:
-  `owned_barrier` fails at it, the one barrier's fails-without.
+  `owned_barrier` fails at it, the one barrier's fails-without. D215's pieces: `fence-keeps-tail`
+  (the fence truncates nothing) and `recover-skips-rewrite` (no rewrite of the last batch), each
+  killed by `owned_failed_barrier`; `fence-cuts-in-flight` (the fence cuts under a write in
+  flight), killed by `owned_fence_paths`.
 
 ## Cost
 

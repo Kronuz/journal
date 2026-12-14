@@ -21,7 +21,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 - Added `Frontier::truncated` (`Truncation`): what the owned recovery cut past the last whole
   batch, its bytes and the batches among them whose header verified; zero on a clean reopen.
 - An append whose barrier fails fences the journal: every later append is refused until a
-  recovery reopens it, and the failed batch's outcome is indeterminate.
+  recovery reopens it, and the failed batch's outcome is indeterminate. The fence truncates the
+  data file to the last acknowledged batch and syncs it, and recovery writes the last batch it
+  keeps again before its barrier, so pages a failed `fdatasync` left clean and never written
+  (Linux) cannot cost a batch acknowledged after the reopen.
 - Format: the owned manifest names its generation's start, not its last batch, and a batch
   header's CRC also covers the data file header's CRC and the batch's offset. No reader for the
   older layout (greenfield).
