@@ -19,8 +19,10 @@ Measurements and qualification records are in [docs/MEASUREMENTS.md](docs/MEASUR
 ### Contract
 
 One serialized executor owns a journal. `append_batch()` returns after the append's one
-durability barrier (in macOS plain mode ordered, not persisted: a prefix survives;
-[docs/mechanisms/append.md](docs/mechanisms/append.md)):
+durability barrier (in macOS plain mode ordered, not persisted: a power loss keeps what the
+session's recovery returned and a prefix of the batches acknowledged since;
+[docs/mechanisms/append.md](docs/mechanisms/append.md)). The session's first append after a
+recovery that reported a torn tail first cuts it and syncs the cut, a second barrier:
 
 ```text
 Append complete batch → sync_data the generation file → return frontier
@@ -42,7 +44,8 @@ becomes an empty store silently.
 expiring when the callback returns. The callback builds unpublished state, usable only
 once recovery succeeds. The first batch that is not whole ends the log: the torn tail of the
 append in flight, reported and left until the session's first append cuts it (recovery cuts
-nothing), unless a batch header verifies after it: then it is
+nothing; it writes its last whole batch again and ends on a device flush, so what it returns
+survives a power cut in either mode), unless a batch header verifies after it: then it is
 damage, and recovery fails closed. Damage in the manifest or the data file's header fails
 closed too; damage confined to the last batch, or a file cut short, reads as the torn tail.
 

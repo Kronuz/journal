@@ -24,7 +24,8 @@ Xapiand opens `plain`, and `full` under `--full-flush-ordering` (Xapiand PLAN D1
 |---|---|---|---|---|
 | Turn barrier, `commit()` | `IO::sync_data_files`, one file | `F_FULLFSYNC` | `F_BARRIERFSYNC` (D198) | `fdatasync` |
 | Turn barrier, `run()` | `SyncData` primitive: the queue's worker calls `File::sync_data` on the file | `F_FULLFSYNC` | `F_BARRIERFSYNC` (D198) | io_uring's own `fdatasync` |
-| An owned append's barrier, and the owned recover's ([append](append.md)) | `SyncData` primitive, `IO::sync_data_files` | `F_FULLFSYNC` | `F_BARRIERFSYNC` | `fdatasync` |
+| An owned append's barrier, the first append's cut, and the owned recover's ([append](append.md)) | `SyncData` primitive, `IO::sync_data_files` | `F_FULLFSYNC` | `F_BARRIERFSYNC` | `fdatasync` |
+| The owned recover's end, after its syncs (D218) | `IO::flush_device` | `F_FULLFSYNC` | `F_FULLFSYNC` | the flush as below |
 | Artifact, the owned journal's generation file and its data file's header | `IO::sync_files`, `File::sync` | `fsync` each, then `F_FULLFSYNC` per device | `fsync` | `fsync` |
 | Namespace barrier | `IO::sync_directory` | directory `fsync`, then `F_FULLFSYNC` on `owner.lock` | directory `fsync` | `fsync` |
 | Ordering point: a table commit and the layout (before and after the renames), the owned manifest (before its rename), a checkpoint publication's turn (before its write), a segment release and a reclaim's first removal (before them), an open (first) ([record-order](record-order.md)) | `IO::order_files_and_directory` | `fsync` each, then `F_FULLFSYNC` | `fsync` each, then one `F_BARRIERFSYNC` | `fsync` each and the directory |

@@ -24,7 +24,7 @@ no sync reached:
 | The turn in flight: its write returned, its barrier did not. A turn never crosses a segment, so its bytes are in one segment, the one holding the newest epoch's last item | `TurnLog::recover`, which keeps the turn when it reads back whole | The `TurnLog` constructor's ordering point over that segment, before the open record; then the new segment's `sync_file` and `sync_directory` and the open record's barrier | L7 |
 | Namespace changes after the last directory sync: a table commit's renames, a segment's recycle, a delete's or a reclaim's removals | `Host::open`'s scan, `load_table`, the turn log's scan | `Host::open`'s first ordering point, then the open's directory syncs: the new segment's preallocation (`sync_file`, `sync_directory`), and a closed group's reopen commit | T13 |
 | An owned journal's manifest rename | the owned `recover` | its `sync_directory` before `recover` returns (a consumer acts on what `replay` and `restore` passed only after) | O3 |
-| An owned journal's append in flight: its write returned, its barrier did not or failed | the owned `recover`, which replays the batch when it reads back whole ([append](append.md)) | the data file's `SyncData`, before that `sync_directory`; the last batch kept written again before it, so a batch replayed from pages a failed barrier kept clean is durable when `recover` returns (append.md, "A failed barrier", D217) | O3, O4 |
+| An owned journal's append in flight: its write returned, its barrier did not or failed | the owned `recover`, which replays the batch when it reads back whole ([append](append.md)) | the data file's `SyncData`, before that `sync_directory`; the last batch kept written again before it, so a batch replayed from pages a failed barrier kept clean is durable when `recover` returns (append.md, "A failed barrier", D217); then a device flush, so plain mode's syncs, which only order, persist too (D218) | O3, O4 |
 
 A table shard's, an artifact's or an owned manifest's bytes are never in this list: each is
 ordered or synced before the rename or the record that makes recovery read it (T3, L3, O1), so
@@ -71,6 +71,7 @@ Mutants (`test/mutants.py`):
 | `served-turn-unordered` | the segment's ordering point (L7) | `served_checkpoint`, `served_append`, `served_found`, both modes; strata's `crash full\|plain kill later` sweep as at journal:a2f10bf (full 16 FAIL; plain 14 FAIL, 6 BLOCKED) |
 | `served-manifest-unsealed` | the owned recover's `sync_directory` (O3) | `served_owned`, both modes |
 | `recover-skips-barrier` | the owned recover's data `SyncData` (O3, O4) | `served_owned`, both modes (kill 3: the batch in flight served, then lost) |
+| `recover-skips-flush` | the owned recover's device flush (O3, D218) | `owned_failed_barrier`, plain mode (a batch the fence cut returns after the reopen) |
 | `served-names-unsealed` | `Host::open`'s first ordering point (T13), L7 and the preallocation's `sync_directory` | `served_close`, both modes (kill 11: a's close served, then lost) |
 
 The names have no single sync point: without any one of T13, L7 or the preallocation's

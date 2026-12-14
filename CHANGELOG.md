@@ -11,17 +11,21 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 ### Changed
 
 - An owned journal's append is durable on one barrier (in macOS plain mode ordered, not
-  persisted: a prefix survives): it writes its batch and makes one `File::sync_data`
+  persisted: a power loss keeps what the session's recovery returned and a prefix of the batches
+  acknowledged since): it writes its batch and makes one `File::sync_data`
   (`F_FULLFSYNC` in full mode, `F_BARRIERFSYNC` in macOS plain mode, `fdatasync` on Linux) where it
   also published a manifest naming the batch (a pending file, an ordering point, a rename and a
   directory sync). Recovery reads whole batches from the generation's start and reports the torn
-  tail, cutting nothing; the session's first append cuts it. A batch header that verifies past a
+  tail, cutting nothing; the session's first append cuts it and syncs the cut before it writes
+  (two barriers, once per session after a crash left a tail). The owned recovery ends on a device
+  flush (`IO::flush_device`) in every mode, so every batch it returns survives a power cut in
+  plain mode too. A batch header that verifies past a
   damaged batch makes it `Corruption`. Damage confined to
   the last batch, or a file cut short, now reads as that torn tail instead of `Corruption`
   ([docs/mechanisms/append.md](docs/mechanisms/append.md)).
 - Added `Frontier::truncated` (`Truncation`): the torn tail the owned recovery found past the last
   whole batch, its bytes and the batches among them whose header verified; zero on a clean reopen.
-  Every recovery reports it until an append succeeds.
+  Every recovery reports it until the session's first append starts.
 - An append whose barrier fails fences the journal: every later append is refused until a
   recovery reopens it, and the failed batch's outcome is indeterminate. The fence truncates the
   data file to the last acknowledged batch and syncs it, and a recovery writes the last batch it
