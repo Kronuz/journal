@@ -289,6 +289,12 @@ MUTANTS = {
         ("include/journal/journal.h", "\t\t\t\tif (!end) { break; }\n", "\t\t\t\tif (end || !end) { break; }\n"),
         ("include/journal/journal.h", "\t\t\tif (later_header(*data_, size, seal, frontier_.offset + 1)) { throw Corruption(\"a damaged batch before a later one\"); }\n", ""),
         ], None, None, "journal_record_order_test", ["owned_append", "full"]),
+    # The append keeps a second barrier, the directory sync that published the manifest naming its
+    # batch (A3's fails-without).
+    "append-second-barrier": ("include/journal/journal.h",
+        "\t\toperation->result();\n\t\tfrontier_ = std::move(*append_target_); append_target_.reset();",
+        "\t\toperation->result(); io_.sync_directory();\n\t\tfrontier_ = std::move(*append_target_); append_target_.reset();",
+        "journal_record_order_test", ["owned_barrier", "full"]),
 }
 
 def build(name, flags):
@@ -318,7 +324,7 @@ def main():
         print(" ".join(build(sys.argv[2], sys.argv[3:]))); return 0
     command = build(sys.argv[1], sys.argv[2:])
     try:
-        result = subprocess.run(command, timeout=180, capture_output=True, text=True)
+        result = subprocess.run(command, timeout=180, capture_output=True, text=True, errors="replace")
         print(result.stdout[-2000:], result.stderr[-2000:])
         killed = result.returncode != 0
     except subprocess.TimeoutExpired:

@@ -709,23 +709,34 @@ void owned_tail(bool plain) {
 	recovers(lost, {"t-1"}, {2 * (24 + 1000), 1}, "a damaged batch before a lost header, " + mode_name(plain));
 	std::cout << "owned_tail, " << mode_name(plain) << '\n';
 }
-// D214: an append whose barrier fails (EIO, before or after the call ran) is not acknowledged, and
-// the store refuses every later append until it is reopened, writing nothing. Its outcome is
-// indeterminate: a same-boot reopen replays it from the page cache and makes it durable; a power
-// loss instead keeps it or not, never anything torn.
-void owned_failed_barrier(bool plain) {
+// D214: an append whose barrier fails (EIO) is not acknowledged, and the store refuses every
+// later append until it is reopened, writing nothing. Its outcome is one of three, each checked by
+// value (append.md, "A failed barrier"): the failed sync dropped the batch's unsynced bytes; it
+// left them readable, clean and not durable (Linux's writeback error); or it ran, then failed.
+void failed_barrier_with(bool plain, const std::string& failed) {
 	const std::string data = "journal-0000000000000001";
 	const auto base = [&] { auto disk = settled_disk(plain); { Owned x(disk, true); x.append("t-1"); } fl::io(disk).flush_device(); return disk; }();
-	const std::vector<std::string> one{"t-1"}, two{"t-1", "t-2"};
-	for (const bool after : {false, true}) {
-		const auto at = std::string(after ? "the barrier ran, then failed" : "the barrier failed") + ", " + mode_name(plain);
+	using Batches = std::vector<std::string>;
+	const auto shown = [](const Batches& batches) {
+		std::string text = "{";
+		for (const auto& batch : batches) { text += " " + (batch.size() > 8 ? std::to_string(batch.size()) + " bytes" : batch); }
+		return text + " }";
+	};
+	const Batches one{"t-1"}, two{"t-1", failed};
+	struct Outcome { std::string what; fl::fault rule; Batches reopened; std::vector<Batches> lost; };
+	for (const auto& [what, rule, reopened, lost] : std::vector<Outcome>{
+			{"the barrier failed, its bytes dropped", {fl::op::sync, 1, EIO, false, false}, one, {one}},
+			{"the barrier failed, its pages kept clean", {fl::op::sync, 1, EIO, false, true}, two, {one}},
+			// macOS plain's barrier orders without persisting, so a power loss may drop the batch.
+			{"the barrier ran, then failed", {fl::op::sync, 1, EIO, true, false}, two, plain ? std::vector<Batches>{one, two} : std::vector<Batches>{two}}}) {
+		const auto at = what + ", " + std::to_string(failed.size()) + "-byte batch, " + mode_name(plain);
 		auto disk = base.snapshot();
 		try {
 			Owned x(disk, false);
-			disk.add_fault(fl::fault{fl::op::sync, 1, EIO, after});
-			bool failed = false;
-			try { x.append("t-2"); } catch (const std::system_error& error) { failed = error.code().value() == EIO; }
-			check(failed && x.store.fenced(), "the append fails with EIO and fences the store: " + at);
+			disk.add_fault(rule);
+			bool threw = false;
+			try { x.append(failed); } catch (const std::system_error& error) { threw = error.code().value() == EIO; }
+			check(threw && x.store.fenced(), "the append fails with EIO and fences the store: " + at);
 			const std::string image(disk.view("own/" + data));
 			const auto mutations = disk.mutations();
 			bool refused = false;
@@ -735,17 +746,31 @@ void owned_failed_barrier(bool plain) {
 		} catch (const std::exception& error) { check(false, "the store: " + std::string(error.what()) + ", " + at); continue; }
 		disk.clear_faults();
 		for (std::size_t draw = 0; draw < draws; ++draw) {
-			auto lost = disk.snapshot(); crash_with(lost, draw, draw);
-			try { Owned y(lost, false); check(y.recovered.batches == one || y.recovered.batches == two, "a power loss keeps the failed batch or not: " + show(y.recovered) + ", " + at); }
-			catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + at); }
+			auto cut = disk.snapshot(); crash_with(cut, draw, draw);
+			try { Owned y(cut, false); check(std::find(lost.begin(), lost.end(), y.recovered.batches) != lost.end(), "a power loss recovers " + shown(y.recovered.batches) + ": " + at + ", draw " + std::to_string(draw)); }
+			catch (const std::exception& error) { check(false, "the recovery after a power loss threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
 		}
+		// A same-boot reopen recovers what the page cache holds, truncating nothing, and the store
+		// appends after it; a power loss then keeps every batch it acknowledged (full mode), or a
+		// prefix of them (plain mode, sync-mode.md).
+		auto after = reopened; after.push_back("t-3");
 		try {
-			{ Owned y(disk, false); check(y.recovered.batches == two && y.truncated == j::Truncation{}, "a same-boot reopen replays the failed batch whole: " + show(y.recovered) + ", " + at); y.append("t-3"); }
-			Owned z(disk, false); check(z.recovered.batches == std::vector<std::string>{"t-1", "t-2", "t-3"}, "the reopened store appends after it: " + show(z.recovered) + ", " + at);
-		} catch (const std::exception& error) { check(false, "the reopen threw " + std::string(error.what()) + ": " + at); }
+			{ Owned y(disk, false); check(y.recovered.batches == reopened && y.truncated == j::Truncation{}, "a same-boot reopen recovers " + shown(reopened) + ", got " + shown(y.recovered.batches) + ": " + at); y.append("t-3"); }
+			Owned z(disk, false); check(z.recovered.batches == after, "the reopened store appends after it, " + shown(after) + ", got " + shown(z.recovered.batches) + ": " + at);
+		} catch (const std::exception& error) { check(false, "the reopen threw " + std::string(error.what()) + ": " + at); continue; }
+		for (std::size_t draw = 0; draw < draws; ++draw) {
+			auto cut = disk.snapshot(); crash_with(cut, draw, draw);
+			try {
+				Owned w(cut, false);
+				const auto& kept = w.recovered.batches;
+				const bool prefix = !kept.empty() && kept.size() <= after.size() && std::equal(kept.begin(), kept.end(), after.begin());
+				check(plain ? prefix : kept == after, "a power loss after the reopened append keeps " + std::string(plain ? "a prefix of " : "") + shown(after) + ", got " + shown(kept) + ": " + at + ", draw " + std::to_string(draw));
+			} catch (const std::exception& error) { check(false, "the recovery after the reopened append's power loss threw " + std::string(error.what()) + ": " + at + ", draw " + std::to_string(draw)); }
+		}
 	}
-	std::cout << "owned_failed_barrier, " << mode_name(plain) << '\n';
+	std::cout << "owned_failed_barrier, " << std::to_string(failed.size()) << "-byte batch, " << mode_name(plain) << '\n';
 }
+void owned_failed_barrier(bool plain) { failed_barrier_with(plain, "t-2"); }
 // O4: each append adds one sync, its barrier, and no mutation but its writes, through the Store,
 // the Journal and the completion-driven mutation; in full mode that one barrier makes it durable.
 void owned_barrier(bool plain) {

@@ -93,13 +93,25 @@ reports both cut.
 
 An append whose barrier fails (`EIO`, before or after the call ran) throws and is not
 acknowledged, and the journal and its store are fenced: every later append is refused, writing
-nothing, until the store is reopened by a recovery (D214). The failed batch's outcome is
-indeterminate, as after a crash before the barrier returns: its bytes may sit whole in the page
-cache, so a same-boot recovery replays it and its `SyncData` makes it durable, while a power loss
-first keeps it or not, never torn. On Linux a writeback error the failed `fdatasync` consumed is
-not reported again, so the recovery's barrier can return 0 with the bytes never on the media; the
-turn log makes the same choice (recovery-sync, L7). The caller treats the error as an unknown
-outcome.
+nothing, until the store is reopened by a recovery (D214). The caller treats the error as an
+unknown outcome: which one it gets depends on what the failed sync left, and faultfs models the
+three a kernel can leave, each checked by value (`owned_failed_barrier`):
+
+| The failed sync | A same-boot recovery | A power loss before it |
+|---|---|---|
+| Failed before its effect and dropped the batch's unsynced bytes; reads see the durable ones (faultfs's default) | the batches before it, truncating nothing; the next append writes where the batch was | the batches before it |
+| Failed before its effect and left the pages readable, clean and not durable (Linux's writeback error, faultfs's `keep`) | replays the batch from the page cache, truncating nothing | the batches before it |
+| Ran, then failed | replays the batch | the batch too in full mode and on Linux; in macOS plain mode, with or without it |
+
+D214 accepts the kept-clean case's replay, as the turn log does (recovery-sync, L7): Linux does
+not report the consumed writeback error again, so the recovery's `SyncData` returns 0 with those
+pages never on the media, and nothing writes them unless a later write dirties them. A page the
+next append rewrites (the one holding the batch's end) becomes durable with it; a page it does
+not stays off the media. When the replayed batch spans such pages, a power loss after the next
+acknowledged append leaves the batch damaged before a whole one: `Corruption`, and the batches
+appended after the reopen are lost with it. The fenced store could close it by truncating the
+data file at its last acknowledged offset before it releases the file (the durability review's
+R4 option); it does not.
 
 The scan reads the tail once: after a crash, the append in flight (at most the batch bound); after
 a clean close, nothing. Each offset costs a 4-byte magic compare, and a CRC only where the magic
@@ -136,10 +148,13 @@ The rows of [record-order](record-order.md) this changes:
   so does damage before a lost header (t-2 damaged, t-3's header zeroed: `{t-1}`, 2,048 bytes and
   1 batch reported). Each image checks the reported `Truncation` by value, and the clean reopen
   after an append reports zero.
-- `journal_record_order_owned_failed_barrier_{plain,full}`: an append's sync fails with `EIO`,
-  before and after the call ran: the append throws, the store is fenced, a later append is refused
-  with no mutation and the file's bytes unchanged; a power loss then recovers the batch or not
-  under every crash draw, and a same-boot reopen replays it whole and appends after it.
+- `journal_record_order_owned_failed_barrier_{plain,full}`: an append's sync fails with `EIO` in
+  each of faultfs's three outcomes (the bytes dropped, the pages kept clean, the call ran then
+  failed): the append throws, the store is fenced, a later append is refused with no mutation and
+  the file's bytes unchanged. By value, per outcome: a power loss recovers `{t-1}` (dropped, kept
+  clean), `{t-1, t-2}` (ran, full mode) or either (ran, plain mode); a same-boot reopen recovers
+  `{t-1}` (dropped) or `{t-1, t-2}` (kept clean, ran), truncating nothing, and appends `t-3` after
+  it; a power loss then keeps all of that in full mode and a prefix of it in plain mode.
 - `journal_journal` (`corruption`): over two batches, every flipped byte of the manifest, the
   data file header and the first batch fails closed; every flipped byte of the last batch, and
   every truncation past the file header, recovers the whole batches before it, truncated, and
@@ -158,8 +173,37 @@ The rows of [record-order](record-order.md) this changes:
   end), killed by `served_owned`; `recover-drops-report` (the truncation unreported), killed by
   `owned_tail`. `recover-at-manifest` reverts the recovery rule (recovery stops at the manifest's
   frontier and truncates the batches after it): `owned_append` fails at it, the rule's
-  fails-without.
+  fails-without. `append-second-barrier` keeps the directory sync that published the manifest:
+  `owned_barrier` fails at it, the one barrier's fails-without.
 
 ## Cost
 
-Measured in A4; filled in with the jobs.
+`journal_bench plain|full --compare` (`bench/bench.cc`) appends 64 sequential batches through the
+owned journal on `PosixIO`, then the same bytes through the raw loop: one write and one flush per
+batch, no framing (in plain mode the raw flush is `fsync`, not a barrier). On this macOS host
+(APFS), job 261214-003100-36c087 (exclusive) ran before (journal:c0e0e75) and after
+(journal:bd74275) three times, interleaved, under one boot; each cell is the median of the three
+runs' per-batch medians (p50) or p99s, in ms:
+
+| One 256-byte put | Before p50 | After p50 | Before p99 | After p99 | Change in p50 |
+|---|---|---|---|---|---|
+| plain (runs) | 0.998 (1.037, 0.962, 0.998) | 0.268 (0.310, 0.242, 0.268) | 2.274 | 1.700 | -0.73 ms, 3.7 times faster |
+| full (runs) | 62.98 (62.00, 62.98, 63.30) | 20.03 (20.03, 20.03, 20.85) | 98.50 | 21.93 | -42.95 ms, 3.1 times faster |
+
+| Larger batches, p50 | Before | After |
+|---|---|---|
+| plain, 32 operations (8 KiB) | 1.173 | 0.636 |
+| plain, 256 operations (64 KiB) | 1.093 | 0.530 |
+| full, 32 operations | 62.93 | 20.98 |
+| full, 256 operations | 63.02 | 21.06 |
+
+The A/A noise: the raw loop is the same code in both builds, and its p50 over the six runs spans
+0.038-0.047 ms plain and 20.05-20.93 ms full; the journal's own runs span 0.08 ms (plain) and
+1.3 ms (full) within each arm. The plain change is about ten times the spread, the full change
+about thirty. In full mode the append now costs what one `F_FULLFSYNC` costs: 20.03 ms against the
+raw loop's 20.05-20.93, where it paid three (the data file, the manifest's ordering point, the
+directory). A put makes one device cache flush instead of three. In plain mode it pays 0.23 ms
+over the raw `fsync`: `F_BARRIERFSYNC`, the framing and the library's path, not separated here.
+Xapiand's cluster found measured the put at 0.53 ms in plain mode before the change (job
+261207-143746-fbaa2b, `write_until` and `append_batch`); this bench's before is 1.0 ms for its
+64 sequential batches, of which the change removes 0.73 ms.
