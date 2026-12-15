@@ -6,6 +6,31 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-14
+
+### Added
+
+- Format versions within one major ([docs/mechanisms/compatibility.md](docs/mechanisms/compatibility.md)):
+  every persisted format reads its family and version apart (`Format`), and a version outside the
+  window this build reads throws `Unsupported` (not a `Corruption`), naming the magic found and the
+  window, before anything is truncated, replayed, rolled over or written. This covers the turn log
+  (`RFTW`, 2), the manifest (`KRNZJMC`, 1-2), the data file (`KNZJDTA`, 1-2), the batch (`KTB`, 1),
+  the artifact (`KRNZART`, 1-2) and its seal (`KNZSEAL`, 1), the host layout (`RJHL`, 1), the group
+  table (`RJGT`, 1) and the framing (the stream magic's own version, e.g. strata's `STRLOG01`).
+- `Journal::recover` and `Store::recover` take a third callback, `admit(const Frontier&)`, called once
+  the frontier's versions are judged and before any artifact read, replay or write; it refuses the
+  frontier's identity by throwing.
+
+### Changed
+
+- Under `RFTW0002`, a fragment header on a current sector with an unknown type, a nonzero reserved
+  byte, or a zero length with either set is `Corruption`; it read as a gap.
+- A newer block in a turn log, a framing stream, or a batch past the frontier reads as unsupported;
+  it read as a gap, a torn or damaged tail, or a torn batch the first append cut.
+- `Host::open` judges the layout and every table shard before it removes a leftover, and recovers
+  every loop's log before any loop writes its open record (`TurnLog::Deferred`,
+  `TurnDriver::start`). A re-partition reads every old log before it writes a new one.
+
 ## 2026-12-09
 
 ### Changed

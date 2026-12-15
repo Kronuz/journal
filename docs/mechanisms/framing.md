@@ -13,6 +13,8 @@ manifest type and byte helpers.
 
 - A **stream** (`framing::Stream`) names what every byte is bound to: an 8-byte magic, a 16-byte
   identity, the block size, the segment number, the epoch, and whether headers carry manifests.
+  The magic's trailing digits are its version: a sealed header of another version of its family
+  is `Unsupported` before the tail rule ([compatibility.md](compatibility.md)).
 - A **block** opens with a header: magic, identity, segment (8), block number (4), epoch (8), the
   manifest's segment (8), block (4) and count (2), 16 bytes per manifest entry, CRC-32C (4). Without a
   manifest the count is `0xffff`, the manifest's segment and block are zero (a reader refuses
