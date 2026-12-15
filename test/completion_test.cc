@@ -357,7 +357,7 @@ int main() {
 		std::filesystem::current_path() / ".scratch" / ("completion-test-" + std::to_string(::getpid()));
 	try {
 #ifdef __linux__
-		LinuxCompletionQueue qualification(LinuxCompletionPolicy::RequireNative);
+		LinuxCompletionQueue qualification(CompletionPolicy::RequireNative);
 		check(qualification.native_available(), "qualification requires real io_uring");
 #endif
 		std::filesystem::create_directories(directory.parent_path());

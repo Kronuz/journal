@@ -55,8 +55,8 @@ int main(int argc, char **argv) {
 		identity[0] = 'b';
 		journal.create(identity);
 		LinuxCompletionQueue queue(std::string_view(argv[1]) == "native"
-									   ? LinuxCompletionPolicy::RequireNative
-									   : LinuxCompletionPolicy::Fallback);
+									   ? CompletionPolicy::RequireNative
+									   : CompletionPolicy::Fallback);
 		const std::string payload(4096, 'x');
 		std::vector<double> latency;
 		latency.reserve(count);

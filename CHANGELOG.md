@@ -6,6 +6,13 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-15
+
+### Changed
+
+- Pins completion at c4d6fab and faultlab at b07c702: completion's `LinuxCompletionPolicy` is now
+  `CompletionPolicy { Automatic, RequireNative, Fallback }`, and the bench and tests use the new name.
+
 ## 2026-12-14
 
 ### Added
