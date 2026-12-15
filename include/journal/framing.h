@@ -307,8 +307,8 @@ private:
 	// Checks the block header at position_ as parse_header does, its manifest and checksum read
 	// a chunk at a time, and steps past it.
 	void enter_block() {
-		char chunk[1024]; fetch(position_, chunk, header_fixed);
-		const std::string_view fixed(chunk, header_fixed);
+		char head[header_fixed], chunk[1024]; fetch(position_, head, header_fixed);
+		const std::string_view fixed(head, header_fixed);  // kept whole: the manifest reads reuse chunk
 		const auto header = header_shape(fixed, stream_);
 		if (header.check != Check::ok) { throw Corruption("invalid log block header"); }
 		Checksum checksum; checksum.update(fixed);
