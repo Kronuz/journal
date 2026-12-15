@@ -24,8 +24,9 @@
 // picks the stream: even, the manifest log's (512-byte blocks, no manifests); odd, 1 KiB blocks
 // with manifests. Beyond memory safety it checks the reader's claims: records in order inside
 // the file; a clean read ends at the end of file; a torn one stops at zeros or at a sector
-// multiple; the records re-emit to the input's bytes outside padding; the prefix through the
-// last whole record reads clean; read_record reads each record back.
+// multiple; a refusal (Unsupported) names the stream's family at a version outside its window;
+// the records re-emit to the input's bytes outside padding; the prefix through the last whole
+// record reads clean; read_record reads each record back.
 #include "journal/framing.h"
 #include "faultlab/faultfs.h"
 
@@ -60,7 +61,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 	if (!size) { return 0; }
 	const auto& stream = data[0] % 2 ? with_manifests : manifest_log;
 	const std::string_view bytes(reinterpret_cast<const char*>(data + 1), size - 1);
-	const auto scan = f::scan(bytes, stream);
+	f::Scan scan;
+	try {
+		scan = f::scan(bytes, stream);
+	} catch (const j::Unsupported& refused) {
+		const auto format = j::Format::of(stream.magic);
+		require(refused.family() == format.family && !format.reads(refused.found()));
+		return 0;
+	}
 
 	std::uint64_t end = 0;
 	for (const auto& record : scan.records) { require(record.offset >= end && record.end > record.offset && record.end <= bytes.size() && !record.bytes.empty()); end = record.end; }

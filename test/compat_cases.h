@@ -53,8 +53,8 @@ struct Directory {
 std::string slurp(const fs::path& path) { std::ifstream file(path, std::ios::binary); return {std::istreambuf_iterator<char>(file), {}}; }
 void spit(const fs::path& path, std::string_view bytes) { std::ofstream file(path, std::ios::binary | std::ios::trunc); file.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); }
 std::string le32(std::uint32_t value) { std::string bytes; j::put32(bytes, value); return bytes; }
-// Seals `bytes` again with the CRC-32C over everything before its last 4 bytes.
-void reseal_end(std::string& bytes, std::size_t end) { bytes.replace(end - 4, 4, le32(j::crc32c(std::string_view(bytes).substr(0, end - 4)))); }
+// Seals bytes [begin, end) again: the CRC-32C over them but their last 4 bytes, stored in those.
+void reseal_end(std::string& bytes, std::size_t end, std::size_t begin = 0) { bytes.replace(end - 4, 4, le32(j::crc32c(std::string_view(bytes).substr(begin, end - 4 - begin)))); }
 // The first file whose name starts with `prefix`, in name order.
 std::string first(const Directory& directory, std::string_view prefix) {
 	std::optional<std::string> found;
@@ -252,7 +252,7 @@ void strlog02() {
 	const auto header = f::header_bytes(f::no_manifest);
 	if (bytes.size() < 5 * 512) { throw std::runtime_error("the stream is shorter than five blocks"); }
 	auto newer = bytes;
-	newer[2 * 512 + 7] = '2'; reseal_end(newer, 2 * 512 + header);
+	newer[2 * 512 + 7] = '2'; reseal_end(newer, 2 * 512 + header, 2 * 512);
 	spit(directory / "manifest-1", newer);
 	j::PosixIO io(directory.path, full);
 	auto read = [&] { auto file = io.open_existing("manifest-1"); return f::scan(f::read_file(*file), stream); };
@@ -335,6 +335,7 @@ void shared_admit() {
 		store.create(identity);
 		auto& turns = host.driver_of(7);
 		while (!turns.idle()) { turns.commit(); }
+		while (!store.inventory_step(64).complete) {}
 		store.close();
 	}
 	auto io = std::make_shared<j::PosixIO>(directory.path, full);

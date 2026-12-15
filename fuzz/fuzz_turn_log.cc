@@ -22,9 +22,10 @@
 
 // libFuzzer target for the shared journal's decoders (Track C, T8): data[0] picks one.
 //   0: the input is a turn-log segment (block headers, manifests, fragments); recovery
-//      either throws Corruption or recovers, and a recovered log accepts a turn.
-//   1: the input is a group's checkpoint record; a shared Store's recovery either throws
-//      Corruption or recovers a frontier whose sequence is its base.
+//      throws Corruption, refuses a version as Unsupported, or recovers, and a recovered log
+//      accepts a turn.
+//   1: the input is a group's checkpoint record; a shared Store's recovery throws Corruption,
+//      refuses a version as Unsupported, or recovers a frontier whose sequence is its base.
 #include "faultlab/faultfs.h"
 #include "journal/store.h"
 
@@ -50,7 +51,9 @@ void segment(std::string_view bytes) {
 		for (const auto& [group, records] : recovered.groups) { if (!recovered.lost.contains(group)) { turn.push_back({group, records.back().sequence + 1, j::TurnRecordKind::Batch, "x"}); } }
 		if (turn.empty()) { turn.push_back({1u << 20, 1, j::TurnRecordKind::Batch, "x"}); }
 		log.append(turn);
-	} catch (const j::Corruption&) {}
+	} catch (const j::Corruption&) {
+	} catch (const j::Unsupported&) {
+	}
 }
 
 void checkpoint_record(std::string_view bytes) {
@@ -72,6 +75,7 @@ void checkpoint_record(std::string_view bytes) {
 		auto frontier = store.recover([](std::uint64_t, std::string_view) {}, [](const j::Frontier&, j::ArtifactReader&, std::span<j::ArtifactReader>) {});
 		if (frontier.sequence < frontier.base_sequence) { std::abort(); }
 	} catch (const j::Corruption&) {
+	} catch (const j::Unsupported&) {
 	} catch (const std::runtime_error&) {  // an artifact the record names does not exist
 	}
 }
