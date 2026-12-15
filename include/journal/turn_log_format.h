@@ -116,6 +116,23 @@ inline constexpr std::size_t sector_bytes = 512, sector_data = 504;
 // length (2), type (1), reserved (1); a zero length ends the segment's data.
 inline constexpr std::size_t header_fixed = 58, fragment_header = 4;
 inline constexpr std::uint16_t no_manifest = 0xffff;
+inline constexpr Format format{"RFTW", 4, 2, 2};  // docs/mechanisms/compatibility.md
+// A block header of this stream's segment and block at another version: unsupported (R1 item 1).
+// Its envelope, frozen for the major, is the sector geometry and bytes 0-35: the magic, identity,
+// segment and block; the caller has checked the sector holding them is current.
+inline void judge_block(std::string_view fixed, const Identity& identity, std::uint64_t segment, std::uint64_t block) {
+	if (fixed.substr(8, 16) == std::string_view(identity.data(), 16) && framing::peek64(fixed.substr(24)) == segment && framing::peek32(fixed.substr(32)) == block) {
+		judge(format, fixed.substr(0, 8));
+	}
+}
+// A fragment header on a current sector is all zeros, the data's end, or one of this version's
+// fragments: types and the reserved byte are closed within a version (R1 item 1), so anything else
+// is corrupt, never a gap.
+inline void judge_fragment(std::string_view header) {
+	const auto type = static_cast<std::uint8_t>(header[2]);
+	if (std::all_of(header.begin(), header.begin() + fragment_header, [](char c) { return c == '\0'; })) { return; }
+	if (!framing::get16(header) || type < framing::Full || type > framing::Last || header[3]) { throw Corruption("unknown log fragment type or reserved byte"); }
+}
 inline constexpr std::size_t header_bytes(std::uint16_t count) { return header_fixed + (count == no_manifest ? 0 : 16 * std::size_t{count}); }
 // The data bytes `bytes` of whole sectors hold, and the file offset of a data position.
 inline constexpr std::uint64_t data_bytes(std::uint64_t bytes) { return bytes / sector_bytes * sector_data; }
@@ -322,6 +339,7 @@ private:
 	void enter_block() {
 		char fixed[header_fixed]; sectors_.read(position_, fixed, header_fixed, block_);
 		const std::string_view view(fixed, header_fixed);
+		judge_block(view, stream_.identity, stream_.segment, position_ / block_);
 		const auto count = framing::get16(view.substr(56));
 		if (view.substr(0, 8) != magic || view.substr(8, 16) != std::string_view(stream_.identity.data(), 16) || framing::peek64(view.substr(24)) != stream_.segment ||
 			framing::peek32(view.substr(32)) != position_ / block_ || framing::peek64(view.substr(36)) != stream_.epoch || header_bytes(count) + fragment_header >= block_) {
@@ -444,6 +462,7 @@ inline void scan_segment(File& file, const Identity& identity, const TurnLogOpti
 		const auto first_sector = index * per_block;
 		const std::string_view view(data);
 		auto fixed = need(first_sector, 0, header_fixed);
+		if (fixed == Sector::current) { judge_block(view, identity, segment, index); }
 		const auto count = fixed == Sector::current ? framing::get16(view.substr(56)) : 0;
 		const bool shaped = fixed == Sector::current && view.substr(0, 8) == magic && view.substr(8, 16) == std::string_view(identity.data(), 16) &&
 			framing::peek64(view.substr(24)) == segment && framing::peek32(view.substr(32)) == index && header_bytes(count) + fragment_header < block &&
@@ -462,6 +481,7 @@ inline void scan_segment(File& file, const Identity& identity, const TurnLogOpti
 		std::size_t position = header_bytes(count);
 		while (block - position >= fragment_header + 1) {
 			auto check = need(first_sector, position, fragment_header);
+			if (check == Sector::current) { judge_fragment(view.substr(position, fragment_header)); }
 			const std::size_t length = check == Sector::current ? framing::get16(view.substr(position)) : 0;
 			const auto type = check == Sector::current ? static_cast<std::uint8_t>(view[position + 2]) : 0;
 			const bool parses = length && fragment_header + length <= block - position && type >= framing::Full && type <= framing::Last && !view[position + 3];

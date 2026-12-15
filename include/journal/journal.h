@@ -286,13 +286,24 @@ public:
 	}
 	template <class Replay, class Restore>
 	Frontier recover(Replay&& replay, Restore&& restore) {
+		return recover(std::forward<Replay>(replay), std::forward<Restore>(restore), [](const Frontier&) {});
+	}
+	// `admit` sees the frontier once every version it names is judged, before any artifact is read,
+	// any batch replayed, or any byte written; it refuses the frontier's identity by throwing.
+	template <class Replay, class Restore, class Admit>
+	Frontier recover(Replay&& replay, Restore&& restore, Admit&& admit) {
 		unused();
-		if (shared()) { return recover_shared(replay, restore); }
+		if (shared()) { return recover_shared(replay, restore, admit); }
 		try {
 			owner_->lock = io_.acquire_owner(false);
 			auto manifest = io_.open_existing(manifest_name);
 			auto manifest_length = manifest->size();
-			if (manifest_length < manifest_size || manifest_length > maximum_owned_manifest_size) { throw Corruption("invalid manifest size"); }
+			if (manifest_length < manifest_size || manifest_length > maximum_owned_manifest_size) {
+				if (manifest_length >= manifest_format.size() + 4 && manifest_length <= judged_manifest_size) {
+					std::string bytes(static_cast<std::size_t>(manifest_length), '\0'); read_all(*manifest, 0, bytes); judge_manifest(bytes);
+				}
+				throw Corruption("invalid manifest size");
+			}
 			std::array<char, maximum_owned_manifest_size> raw{};
 			read_all(*manifest, 0, std::span<char>(raw.data(), static_cast<std::size_t>(manifest_length)));
 			frontier_ = decode_manifest(std::string_view(raw.data(), static_cast<std::size_t>(manifest_length)));
@@ -304,12 +315,18 @@ public:
 				throw Corruption("an owned manifest names its generation's start");
 			}
 			auto size = data_->size();
+			if (size >= file_format.size()) {
+				std::array<char, 8> magic{};
+				read_all(*data_, 0, magic);
+				judge(file_format, std::string_view(magic.data(), magic.size()));
+			}
 			if (size < frontier_.offset) { throw Corruption("journal shorter than its header"); }
 			std::array<char, file_header_v2_size> raw_header{};
 			read_all(*data_, 0, std::span<char>(raw_header.data(), expected_header.size()));
 			if (std::string_view(raw_header.data(), expected_header.size()) != expected_header) {
 				throw Corruption("journal identity or header mismatch");
 			}
+			admit(std::as_const(frontier_));
 			if (frontier_.checkpoint) {
 				validate_artifact_bound(*frontier_.checkpoint);
 				ArtifactReader checkpoint(io_, owner_, frontier_.identity, *frontier_.checkpoint);
@@ -540,12 +557,16 @@ private:
 	static constexpr std::uint64_t manifest_v2_magic = 0x32434d4a5a4e524bull; // KRNZJMC2
 	static constexpr std::uint64_t file_v2_magic = 0x324154444a5a4e4bull;
 	static constexpr std::uint32_t batch_magic = 0x3142544bu;             // KTB1
+	// Each family's window (docs/mechanisms/compatibility.md): version 1 is generation 1's
+	// manifest and data file, version 2 a checkpoint generation's.
+	static constexpr Format manifest_format{"KRNZJMC", 1, 1, 2}, file_format{"KNZJDTA", 1, 1, 2}, batch_format{"KTB", 1, 1, 1};
 	// Each manifest's least size, with no closed hard state; it adds the closed state's bytes.
 	static constexpr std::size_t manifest_size = 56, file_header_size = 28, batch_header_size = 24;
 	static constexpr std::size_t manifest_v2_size = 112, file_header_v2_size = 60, maximum_dependencies = 8;
 	// Only a shared group's record carries a closed hard state: an owned manifest file never does.
 	static constexpr std::size_t maximum_owned_manifest_size = manifest_v2_size + maximum_dependencies * 28;
 	static constexpr std::size_t maximum_manifest_size = maximum_owned_manifest_size + maximum_closed;
+	static constexpr std::size_t judged_manifest_size = 64 * 1024;  // the largest manifest file read to judge its version
 	std::optional<std::shared_ptr<ArtifactOpen>> start_artifact_open(const PreparedArtifact& artifact, bool asynchronous) {
 		available();
 		if (!artifact.lease_ || artifact.lease_->owner != owner_) { throw std::invalid_argument("foreign or moved artifact preparation"); }
@@ -634,7 +655,7 @@ private:
 				return magic == file_v2_magic && name == "generation-" + detail::hexadecimal(id) && get64(bytes) >= 2;
 			}
 			return magic == file_magic && name == "journal-0000000000000001";
-		} catch (const Corruption&) { return false; }
+		} catch (const Corruption&) { return false; } catch (const Unsupported&) { return false; }  // not provably this journal's
 	}
 	std::shared_ptr<IO> owned_backend() const { return io_lifetime_ ? io_lifetime_ : std::shared_ptr<IO>(&io_, [](IO*) {}); }
 	// create: the group's first record names its identity, so a group recovers before its first
@@ -664,8 +685,8 @@ private:
 	// A group the table holds closed, or one reopened before its first record became durable,
 	// starts from the table's checkpoint record: no turn log is read, and that record is staged
 	// again as the group's first, so its loop holds the group again.
-	template <class Replay, class Restore>
-	Frontier recover_shared(Replay& replay, Restore& restore) {
+	template <class Replay, class Restore, class Admit>
+	Frontier recover_shared(Replay& replay, Restore& restore, Admit& admit) {
 		try {
 			hold_ = host_->hold(group_);
 			const auto status = host_->status(group_);
@@ -679,6 +700,8 @@ private:
 			std::vector<TurnRecord> live;
 			if (released) { live = turns_->live(group_); }
 			if (!turns_->has_group(group_) && !released) {
+				// The table's record is judged and admitted before the reopen changes the table.
+				admit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));
 				if (status == GroupStatus::closed) { host_->reopen_group(group_); }
 				const auto entry = host_->entry(group_);
 				owner_->lock = io_.acquire_owner(false);
@@ -691,6 +714,7 @@ private:
 			}
 			const auto& records = released ? live : turns_->records(group_);
 			if (records.empty() || records.front().kind != TurnRecordKind::Checkpoint) { throw Corruption("the group has no checkpoint record"); }
+			admit(std::as_const(frontier_ = decode_manifest(records.front().payload)));
 			owner_->lock = io_.acquire_owner(false);
 			restore_checkpoint(records.front().payload, restore);
 			const auto base = records.front().sequence;
@@ -745,9 +769,10 @@ private:
 		put32(header, batch_header_checksum(seal, offset, header));
 		return header;
 	}
+	// A header verifies at any version of its family: its check is frozen with the magic
+	// (docs/mechanisms/compatibility.md), so a sealed one of another version is judged, never torn.
 	static bool header_verifies(std::uint32_t seal, std::uint64_t offset, std::string_view header) {
-		auto magic = header;
-		return get32(magic) == batch_magic && batch_header_checksum(seal, offset, header) == checksum_at_end(header);
+		return batch_format.version(header) && batch_header_checksum(seal, offset, header) == checksum_at_end(header);
 	}
 	// The end of the whole batch at `offset`, the one after `sequence`, its payload in `payload`;
 	// zero when no whole batch is there. A header that verifies with another sequence, or a length
@@ -758,6 +783,7 @@ private:
 		read_all(file, offset, raw);
 		std::string_view header(raw.data(), raw.size());
 		if (!header_verifies(seal, offset, header)) { return 0; }
+		judge(batch_format, header);
 		header.remove_prefix(4);
 		const auto length = get32(header);
 		if (sequence == std::numeric_limits<std::uint64_t>::max() || get64(header) != sequence + 1) { throw Corruption("batch sequence mismatch"); }
@@ -777,7 +803,8 @@ private:
 			bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(window + batch_header_size - 1, size - at)));
 			read_all(file, at, std::span<char>(bytes.data(), bytes.size()));
 			for (std::size_t i = 0; i < window && i + batch_header_size <= bytes.size(); ++i) {
-				if (header_verifies(seal, at + i, std::string_view(bytes).substr(i, batch_header_size))) { return true; }
+				const auto header = std::string_view(bytes).substr(i, batch_header_size);
+				if (header_verifies(seal, at + i, header)) { judge(batch_format, header); return true; }
 			}
 		}
 		return false;
@@ -815,8 +842,14 @@ private:
 		put32(result, crc32c(result));
 		return result;
 	}
+	// The CRC-32C at a manifest's end seals its magic at any version and size: a sealed manifest of
+	// another version is unsupported (docs/mechanisms/compatibility.md).
+	static void judge_manifest(std::string_view bytes) {
+		if (bytes.size() >= manifest_format.size() + 4 && crc32c(bytes.substr(0, bytes.size() - 4)) == checksum_at_end(bytes)) { judge(manifest_format, bytes); }
+	}
 	static Frontier decode_manifest(std::string_view bytes) {
 		// The decoder checks its own length: a shared group's record reaches it unchecked.
+		judge_manifest(bytes);
 		if (bytes.size() < manifest_size || bytes.size() > maximum_manifest_size) { throw Corruption("invalid manifest size"); }
 		if (crc32c(bytes.substr(0, bytes.size() - 4)) != checksum_at_end(bytes)) { throw Corruption("manifest checksum mismatch"); }
 		auto length = bytes.size(); auto magic = get64(bytes);

@@ -384,9 +384,14 @@ public:
 		} catch (...) { fence(); throw; }
 	}
 	template <class Replay, class Restore> Frontier recover(Replay replay, Restore restore) {
+		return recover(std::move(replay), std::move(restore), [](const Frontier&) {});
+	}
+	// `admit` refuses the frontier's identity before anything is read past it or written
+	// (Journal::recover).
+	template <class Replay, class Restore, class Admit> Frontier recover(Replay replay, Restore restore, Admit admit) {
 		unopened();
 		try {
-			auto result = journal_->recover(std::move(replay), std::move(restore));
+			auto result = journal_->recover(std::move(replay), std::move(restore), std::move(admit));
 			opened_ = true; inventory_.emplace(io_); return result;
 		} catch (...) { fence(); throw; }
 	}

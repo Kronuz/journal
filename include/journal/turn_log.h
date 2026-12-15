@@ -54,8 +54,15 @@ public:
 	// Recovers the journal in the IO's directory (empty for a new one), then starts a new
 	// epoch whose open record is durable before any turn is admitted (condition 8).
 	TurnLog(IO& io, Identity identity, TurnRecovery& recovered, TurnLogOptions options = {}, const TurnLogGroups& known = {})
-		: io_(io), identity_(identity), options_(valid(options)) {
-		recovered = recover(known);
+		: TurnLog(io, identity, recovered, options, known, deferred) { start(recovered, known); }
+	// Recovers without writing; start() then begins the epoch. A host recovers, and so judges, every
+	// loop's log before any loop writes (docs/mechanisms/compatibility.md).
+	struct Deferred {};
+	static constexpr Deferred deferred{};
+	TurnLog(IO& io, Identity identity, TurnRecovery& recovered, TurnLogOptions options, const TurnLogGroups& known, Deferred)
+		: io_(io), identity_(identity), options_(valid(options)) { recovered = recover(known); }
+	void start(TurnRecovery& recovered, const TurnLogGroups& known) {
+		if (file_) { throw std::logic_error("the turn log has started"); }
 		if (known.settle) { known.settle(recovered); }
 		epoch_ = recovered.epoch; turn_ = recovered.last_turn;
 		for (const auto& [group, records] : recovered.groups) { if (!records.empty()) { sequences_[group] = records.back().sequence; } }

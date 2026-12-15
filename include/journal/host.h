@@ -677,17 +677,19 @@ private:
 		// every removal this open makes on what it reads (docs/mechanisms/record-order.md, T13).
 		io_->order_files_and_directory({});
 		auto names = scan();
+		// The layout and every shard are judged before the open changes a name: a version this
+		// build does not read is refused with the directory as it found it (compatibility.md).
+		std::uint32_t stored = options_.loops;
+		if (names.layout) { std::tie(stored, generation_) = host_detail::decode_layout(host_detail::read_file(*io_, host_detail::layout_name, host_detail::judged_bytes), identity_); }
+		auto table = read_table(names);
 		for (const auto& name : names.pending) { io_->remove(name); }
 		if (!names.pending.empty()) { io_->sync_directory(); }
-		std::uint32_t stored = options_.loops;
 		if (!names.layout) {
 			if (!names.shards.empty() || !logs_.empty()) { throw Corruption("host directory without its layout"); }
 			generation_ = 1;
 			host_detail::replace_file(*io_, std::string(host_detail::layout_name), host_detail::encode_layout(identity_, stored, generation_));
-		} else {
-			std::tie(stored, generation_) = host_detail::decode_layout(host_detail::read_file(*io_, host_detail::layout_name, 64), identity_);
 		}
-		load_table(names);
+		load_table(table);
 		// Logs of another generation are leftovers: an unfinished re-partition's, or the old
 		// generation's that its commit had not yet removed.
 		bool removed = false;
@@ -700,16 +702,19 @@ private:
 		loops_ = stored;
 		if (stored != options_.loops) { repartition(); }
 		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
-		// Each driver's recovery stores its verdict before the driver writes its open record.
+		// Every loop's log recovers, and so is judged, before any loop writes; each driver's
+		// recovery then stores its verdict before the driver writes its open record.
 		auto groups = known(loops_);
 		for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
 		for (std::uint32_t loop = 0; loop < loops_; ++loop) {
 			auto view = loop_io(generation_, loop);
 			loop_views_.push_back(view);
-			drivers_.push_back(std::make_unique<TurnDriver>(*view, identity_, options_.turns, groups[loop]));
+			drivers_.push_back(std::make_unique<TurnDriver>(*view, identity_, options_.turns, groups[loop], TurnLog::deferred));
 			drivers_.back()->retire_with([this](std::uint64_t group) { return retired_floor(group); });
 			drivers_.back()->before_turn([this, loop] { commit_transitions(loop); });
 		}
+		for (std::uint32_t loop = 0; loop < loops_; ++loop) { drivers_[loop]->start(groups[loop]); }
+		started_ = true;
 		// A bounded group's table entry stores its bound before anything serves, so the bound
 		// outlives the damage; the log then keeps its records after the bound, and it is not lost.
 		std::set<std::uint64_t> lost; std::map<std::uint64_t, std::uint64_t> bounded;
@@ -729,24 +734,39 @@ private:
 		for (auto& shard : shards_) { std::erase_if(shard, [](const auto& item) { return host_detail::filed(item.second); }); }
 		ranges_.resize(loops_);  // last: the open's commits publish to no table
 	}
-	// Reads each slot's stored shards: an interrupted commit's files go first (host_detail::resolve),
-	// and a damaged or missing shard fails only its own groups, which are lost.
-	void load_table(Names& names) {
-		bool removed = false;
+	// Each slot's stored shards, sorted into those that stand and an interrupted commit's leftovers
+	// (host_detail::resolve), read without changing a name: every shard, a leftover included, is
+	// judged first. A damaged or missing shard fails only its own groups, which are lost.
+	struct Slot { std::vector<std::uint64_t> kept, stale, missing, damaged; std::map<std::uint64_t, GroupEntry> entries; };
+	std::map<std::uint32_t, Slot> read_table(Names& names) {
+		std::map<std::uint32_t, Slot> table;
 		for (auto& [slot, found] : names.shards) {
 			std::sort(found.begin(), found.end(), host_detail::path_order);
-			std::vector<std::uint64_t> kept, stale, missing;
-			host_detail::resolve(found, 1, kept, stale, missing);
-			for (auto node : stale) { io_->remove(host_detail::shard_name({slot, node})); removed = true; }
-			damaged_[slot] = missing;
-			for (auto node : kept) {
-				if (std::find(missing.begin(), missing.end(), node) != missing.end()) { continue; }
+			auto& read = table[slot];
+			host_detail::resolve(found, 1, read.kept, read.stale, read.missing);
+			read.damaged = read.missing;
+			for (auto node : read.stale) {
+				try { host_detail::judge_sealed(host_detail::table_format, host_detail::read_file(*io_, host_detail::shard_name({slot, node}), std::uint64_t{1} << 32)); }
+				catch (const Corruption&) {}  // a leftover, removed whatever its bytes
+			}
+			for (auto node : read.kept) {
+				if (std::find(read.missing.begin(), read.missing.end(), node) != read.missing.end()) { continue; }
 				try {
 					auto entries = host_detail::decode_shard(host_detail::read_file(*io_, host_detail::shard_name({slot, node}), std::uint64_t{1} << 32), identity_, {slot, node});
-					shards_[slot].merge(entries);
-				} catch (const Corruption&) { damaged_[slot].push_back(node); }
+					read.entries.merge(entries);
+				} catch (const Corruption&) { read.damaged.push_back(node); }
 			}
-			nodes_[slot] = std::move(kept);
+		}
+		return table;
+	}
+	// Removes the leftovers read_table found and keeps what stands.
+	void load_table(std::map<std::uint32_t, Slot>& table) {
+		bool removed = false;
+		for (auto& [slot, read] : table) {
+			for (auto node : read.stale) { io_->remove(host_detail::shard_name({slot, node})); removed = true; }
+			damaged_[slot] = std::move(read.damaged);
+			shards_[slot].merge(read.entries);
+			nodes_[slot] = std::move(read.kept);
 		}
 		if (removed) { io_->sync_directory(); }
 	}
@@ -773,7 +793,7 @@ private:
 			if (found->second.bound != at) { found->second.bound = at; changed.insert(id); }
 			stored.insert(id);
 		}
-		for (std::uint32_t slot = 0; slot < host_detail::slots && drivers_.size() == loops_; ++slot) {  // every driver runs
+		for (std::uint32_t slot = 0; slot < host_detail::slots && started_; ++slot) {  // every driver runs
 			for (auto& [id, entry] : shards_[slot]) {
 				if (!entry.bound || bounded.contains(id) || entry.state != GroupState::open) { continue; }
 				const auto& records = driver_of(id).records(id);
@@ -814,6 +834,8 @@ private:
 	void repartition() {
 		std::set<std::uint64_t> lost;
 		auto groups = known(loops_);
+		// Every old log is read, and so judged, before a target log is written (compatibility.md).
+		for (std::uint32_t loop = 0; loop < loops_; ++loop) { TurnLog::read(*loop_io(generation_, loop), identity_, options_.turns, groups[loop]); }
 		const auto next = generation_ + 1;
 		// A turn never crosses a segment: a quarter of one, counting each record's framing.
 		const auto budget = options_.turns.segment_bytes / 4;
@@ -894,6 +916,7 @@ private:
 	// has the rule.
 	std::vector<host_detail::Ranges> ranges_;
 	std::vector<std::unique_ptr<TurnDriver>> drivers_;
+	bool started_ = false;  // every driver has written its open record
 };
 
 }  // namespace kronuz::journal

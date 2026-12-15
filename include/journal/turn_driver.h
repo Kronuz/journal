@@ -133,6 +133,10 @@ class TurnDriver {
 public:
 	TurnDriver(IO& io, Identity identity, TurnLogOptions options = {}, const TurnLogGroups& known = {})
 		: io_(io), identity_(identity), log_(io, identity, recovered_, options, known) {}
+	// Recovers without writing; start() then writes the open record (TurnLog::Deferred).
+	TurnDriver(IO& io, Identity identity, TurnLogOptions options, const TurnLogGroups& known, TurnLog::Deferred deferred)
+		: io_(io), identity_(identity), log_(io, identity, recovered_, options, known, deferred) {}
+	void start(const TurnLogGroups& known) { log_.start(recovered_, known); }
 	TurnDriver(const TurnDriver&) = delete;
 	TurnDriver& operator=(const TurnDriver&) = delete;
 	~TurnDriver() {

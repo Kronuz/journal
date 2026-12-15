@@ -84,6 +84,13 @@ enum class GroupStatus { none, stored, closed, lost, bounded };
 
 namespace host_detail {
 inline constexpr std::string_view layout_magic{"RJHL0001", 8}, table_magic{"RJGT0001", 8};
+// Each file's window (docs/mechanisms/compatibility.md). The CRC-32C at a file's end seals its
+// magic at any version and size, so a sealed file of another version is unsupported, never damaged.
+inline constexpr Format layout_format{"RJHL", 4, 1, 1}, table_format{"RJGT", 4, 1, 1};
+inline constexpr std::uint64_t judged_bytes = 64 * 1024;  // the largest layout read to judge its version
+inline void judge_sealed(const Format& format, std::string_view bytes) {
+	if (bytes.size() >= format.size() + 4 && crc32c(bytes.substr(0, bytes.size() - 4)) == detail::checksum_at_end(bytes)) { judge(format, bytes); }
+}
 inline constexpr std::uint32_t slots = 4096;
 inline constexpr std::uint64_t serial_block = 64;
 inline constexpr std::size_t sweep_floor = 64;  // the range table's least sweep threshold
@@ -190,6 +197,7 @@ inline std::string encode_layout(const Identity& host, std::uint32_t loops, std:
 	return bytes;
 }
 inline std::pair<std::uint32_t, std::uint64_t> decode_layout(std::string_view bytes, const Identity& host) {
+	judge_sealed(layout_format, bytes);
 	if (bytes.size() != 40 || crc32c(bytes.substr(0, 36)) != detail::checksum_at_end(bytes)) { throw Corruption("damaged host layout"); }
 	if (bytes.substr(0, 8) != layout_magic || bytes.substr(8, 16) != std::string_view(host.data(), host.size())) { throw Corruption("foreign host layout"); }
 	bytes.remove_prefix(24);
@@ -218,6 +226,7 @@ inline std::string encode_shard(const Identity& host, const std::map<std::uint64
 	return bytes;
 }
 inline std::map<std::uint64_t, GroupEntry> decode_shard(std::string_view bytes, const Identity& host, Shard shard) {
+	judge_sealed(table_format, bytes);
 	if (bytes.size() < 32 || crc32c(bytes.substr(0, bytes.size() - 4)) != detail::checksum_at_end(bytes)) { throw Corruption("damaged group table"); }
 	if (bytes.substr(0, 8) != table_magic || bytes.substr(8, 16) != std::string_view(host.data(), host.size())) { throw Corruption("foreign group table"); }
 	bytes.remove_prefix(24); bytes.remove_suffix(4);

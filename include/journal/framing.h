@@ -224,13 +224,23 @@ inline bool names_block(std::string_view fixed, const Stream& stream, std::uint6
 	return fixed.substr(0, 8) == stream.magic && fixed.substr(8, 16) == std::string_view(stream.identity.data(), 16) && peek64(fixed.substr(24)) == stream.segment &&
 		peek32(fixed.substr(32)) == index;
 }
+// A sealed header of the stream's segment and block `index` at another version of its magic's
+// family is unsupported (R1 item 4). The envelope, frozen for the major: bytes 0-35 (magic,
+// identity, segment, block), the count at 56 and the CRC-32C at the header's end, which seals them.
+inline void judge_block(std::string_view fixed, const Stream& stream, std::uint64_t index) {
+	if (fixed.substr(8, 16) == std::string_view(stream.identity.data(), 16) && peek64(fixed.substr(24)) == stream.segment && peek32(fixed.substr(32)) == index) {
+		judge(Format::of(stream.magic), fixed.substr(0, 8));
+	}
+}
 inline Header parse_header(std::string_view block, const Stream& stream, std::uint64_t index) {
 	Header header;
 	if (block.size() < (stream.manifests ? header_fixed : header_bytes(no_manifest))) { header.check = Check::cut; return header; }
 	header = header_shape(block, stream);
 	if (header.check != Check::ok) { return header; }
 	if (header.size > block.size()) { header.check = Check::cut; return header; }
-	if (!names_block(block, stream, index) || peek32(block.substr(header.size - 4)) != crc32c(block.substr(0, header.size - 4))) { header.check = Check::bad; return header; }
+	if (peek32(block.substr(header.size - 4)) != crc32c(block.substr(0, header.size - 4))) { header.check = Check::bad; return header; }
+	judge_block(block, stream, index);
+	if (!names_block(block, stream, index)) { header.check = Check::bad; return header; }
 	header.epoch = peek64(block.substr(36));
 	return header;
 }
@@ -300,7 +310,7 @@ private:
 		char chunk[1024]; fetch(position_, chunk, header_fixed);
 		const std::string_view fixed(chunk, header_fixed);
 		const auto header = header_shape(fixed, stream_);
-		if (header.check != Check::ok || !names_block(fixed, stream_, position_ / stream_.block_bytes) || peek64(fixed.substr(36)) != stream_.epoch) { throw Corruption("invalid log block header"); }
+		if (header.check != Check::ok) { throw Corruption("invalid log block header"); }
 		Checksum checksum; checksum.update(fixed);
 		char stored[4] = {};
 		const std::uint64_t end = position_ + header.size, sum = end - 4;
@@ -313,6 +323,8 @@ private:
 			at += n;
 		}
 		if (checksum.value() != peek32(std::string_view(stored, 4))) { throw Corruption("invalid log block header"); }
+		judge_block(fixed, stream_, position_ / stream_.block_bytes);
+		if (!names_block(fixed, stream_, position_ / stream_.block_bytes) || peek64(fixed.substr(36)) != stream_.epoch) { throw Corruption("invalid log block header"); }
 		position_ = end;
 	}
 	File& file_; Stream stream_; std::uint64_t position_;
@@ -370,10 +382,19 @@ inline bool whole_record_after(std::string_view bytes, std::uint64_t at, const S
 	}
 	return false;
 }
+// Parses each block header after the one holding `at`: one of another version is unsupported
+// wherever the read stopped, so no tail verdict drops it.
+inline void judge_after(std::string_view bytes, std::uint64_t at, const Stream& stream) {
+	for (std::uint64_t start = (at / stream.block_bytes + 1) * stream.block_bytes; start < bytes.size(); start += stream.block_bytes) {
+		parse_header(bytes.substr(start, stream.block_bytes), stream, start / stream.block_bytes);
+	}
+}
 }  // namespace detail
 
-// Reads a growing log from its start. At the first header or fragment that does not verify,
-// the tail rule decides from that point alone; the first row that matches decides:
+// Reads a growing log from its start. A sealed block header of another version of the stream's
+// family, anywhere in the file, is Unsupported before any verdict (judge_block). At the first
+// header or fragment that does not verify, the tail rule decides from that point alone; the first
+// row that matches decides:
 //   a record left without its last fragment, the file ending at a sector multiple: torn;
 //   a header or fragment the end of file cuts: damage (one write per append never cuts one);
 //   one whose bytes are zeros to its block's end or the end of file: torn (never written);
@@ -391,6 +412,7 @@ inline Scan scan(std::string_view bytes, const Stream& stream) {
 			const auto end = std::min((at / block + 1) * block, eof);
 			torn = std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(end), [](char c) { return c == '\0'; });
 		}
+		detail::judge_after(bytes, at, stream);
 		result.tail = torn && !detail::whole_record_after(bytes, at, stream) ? Tail::torn : Tail::damage;
 		return result;
 	};

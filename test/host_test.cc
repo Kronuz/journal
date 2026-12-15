@@ -36,9 +36,11 @@
 // loop's table handed to another thread (adopt_loop), whose calls then pass the debug check while
 // the old owner's abort, as a close on a thread other than the first does without the handoff;
 // idle groups parked, woken, created and re-partitioned under power loss at every step, and
-// parked groups that log damage never costs (journal-idle-groups A3).
+// parked groups that log damage never costs (journal-idle-groups A3); and every format's version
+// window, compat_cases.h (journal-compat).
 // `host_test [case]` runs one case.
 #include "host_support.h"
+#include "compat_cases.h"  // every format's version window (docs/mechanisms/compatibility.md)
 
 struct RangesTag { friend constexpr auto steal(RangesTag); };
 template struct Steal<RangesTag, &j::Host::ranges_>;
@@ -1225,7 +1227,12 @@ int main(int argc, char** argv) {
 		{"close_superseded", close_superseded}, {"closed_recovery", closed_recovery}, {"staged_commit", staged_commit}, {"staged_reopen", staged_reopen},
 		{"staged_park", staged_park}, {"staged_slot_commit", staged_slot_commit}, {"staged_after_reopen", staged_after_reopen}, {"staged_delete", staged_delete},
 		{"staged_sealed", staged_sealed}, {"staged_failed", staged_failed}, {"staged_then_now", staged_then_now}, {"staged_lose", staged_lose},
-		{"staged_stat_eio", staged_stat_eio}, {"staged_crash", staged_crash}};
+		{"staged_stat_eio", staged_stat_eio}, {"staged_crash", staged_crash},
+		{"compat_rftw", compat_rftw}, {"compat_rftw_host_loops", compat_rftw_host_loops}, {"compat_manifest", compat_manifest}, {"compat_data_file", compat_data_file},
+		{"compat_batch", compat_batch}, {"compat_layout", compat_layout}, {"compat_table", compat_table}, {"compat_framing", compat_framing},
+		{"compat_artifacts", compat_artifacts}, {"compat_admit", compat_admit}, {"compat_shared_admit", compat_shared_admit}, {"compat_later_header", compat_later_header},
+		{"compat_fragment_type", compat_fragment_type}, {"compat_fragment_reserved", compat_fragment_reserved}, {"compat_fragment_end", compat_fragment_end},
+		{"compat_framing_fragment", compat_framing_fragment}, {"compat_writers", compat_writers}, {"compat_formats", compat_formats}};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }

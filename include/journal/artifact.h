@@ -83,6 +83,9 @@ struct ArtifactLease {
 constexpr std::uint64_t artifact_magic = 0x315452415a4e524bull;
 constexpr std::uint64_t artifact_v2_magic = 0x325452415a4e524bull;
 constexpr std::uint64_t artifact_seal_magic = 0x314c4145535a4e4bull;
+// The artifact's window and its seal's (docs/mechanisms/compatibility.md): no check sits at a
+// version-independent place, so the magic alone decides.
+inline constexpr Format artifact_format{"KRNZART", 1, 1, 2}, seal_format{"KNZSEAL", 1, 1, 1};
 constexpr std::size_t artifact_v1_header_size = 56;
 constexpr std::size_t artifact_ownership_size = 44, artifact_seal_size = 24;
 constexpr std::size_t artifact_header_size = artifact_ownership_size + artifact_seal_size;
@@ -416,11 +419,14 @@ public:
 				written_ += completion.count;
 				if (written_ == limit) {
 					if (phase_ == Phase::Magic) {
-						std::string_view bytes(raw_.data(), 8); auto magic = get64(bytes);
+						std::string_view bytes(raw_.data(), 8);
+						judge(detail::artifact_format, bytes);
+						auto magic = get64(bytes);
 						if (magic != detail::artifact_magic && magic != detail::artifact_v2_magic) { throw Corruption("unsupported artifact format"); }
 						payload_offset_ = magic == detail::artifact_magic ? detail::artifact_v1_header_size : detail::artifact_header_size;
 						phase_ = Phase::Size; written_ = 0;
 					} else {
+						if (payload_offset_ == detail::artifact_header_size) { judge(detail::seal_format, std::string_view(raw_.data() + detail::artifact_ownership_size, 8)); }
 						auto& expected = payload_offset_ == detail::artifact_v1_header_size ? expected_v1_ : expected_v2_;
 						if (std::string_view(raw_.data(), payload_offset_) != expected) { throw Corruption("artifact header mismatch"); }
 						phase_ = Phase::Done;

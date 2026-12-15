@@ -125,7 +125,7 @@ MUTANTS = {
         "journal_journal_test", ["park_count"]),
     # A damaged table shard fails the host's open instead of its own groups.
     "damaged-shard-fails-open": ("include/journal/host.h",
-        "} catch (const Corruption&) { damaged_[slot].push_back(node); }", "} catch (const Corruption&) { throw; }",
+        "} catch (const Corruption&) { read.damaged.push_back(node); }", "} catch (const Corruption&) { throw; }",
         "journal_host_test", ["table_damage"]),
     # A split node whose children cover it wins at open: the split's changes revert.
     "split-keeps-parent": ("include/journal/host.h",
@@ -332,6 +332,63 @@ MUTANTS = {
     "fence-cuts-in-flight": ("include/journal/journal.h",
         "operation && operation->in_flight()) { return; }", "operation && false) { return; }",
         "journal_record_order_test", ["owned_fence_paths", "full"]),
+    # journal-compat (docs/mechanisms/compatibility.md). Each format's judge removed: its newer
+    # version reads as a gap, damage or a torn tail again (A1).
+    "rftw-unjudged": ("include/journal/turn_log_format.h",
+        "\t\tif (fixed == Sector::current) { judge_block(view, identity, segment, index); }\n", "",
+        "journal_host_test", ["compat_rftw"]),
+    "manifest-unjudged": ("include/journal/journal.h",
+        "== checksum_at_end(bytes)) { judge(manifest_format, bytes); }", "== checksum_at_end(bytes)) {}",
+        "journal_host_test", ["compat_manifest"]),
+    "data-file-unjudged": ("include/journal/journal.h",
+        "\t\t\t\tjudge(file_format, std::string_view(magic.data(), magic.size()));\n", "",
+        "journal_host_test", ["compat_data_file"]),
+    "batch-unjudged": ("include/journal/journal.h",
+        "return batch_format.version(header) && batch_header_checksum", "return batch_format.version(header) == 1u && batch_header_checksum",
+        "journal_host_test", ["compat_batch"]),
+    "layout-unjudged": ("include/journal/host_table.h",
+        "\tjudge_sealed(layout_format, bytes);\n", "",
+        "journal_host_test", ["compat_layout"]),
+    "table-unjudged": ("include/journal/host_table.h",
+        "\tjudge_sealed(table_format, bytes);\n", "",
+        "journal_host_test", ["compat_table"]),
+    "framing-unjudged": ("include/journal/framing.h",
+        "\tjudge_block(block, stream, index);\n", "",
+        "journal_host_test", ["compat_framing"]),
+    # Each loop starts as it recovers: loop 0 writes its open record before loop 1's newer log refuses.
+    "host-loops-not-deferred": ([("include/journal/host.h", "groups[loop], TurnLog::deferred));", "groups[loop]));"),
+        ("include/journal/host.h", "\t\tfor (std::uint32_t loop = 0; loop < loops_; ++loop) { drivers_[loop]->start(groups[loop]); }\n", "")], None, None,
+        "journal_host_test", ["compat_rftw_host_loops"]),
+    # A2: the frontier is admitted only after the batches replay and the last one is written again.
+    "admit-after-rewrite": ([("include/journal/journal.h", "\t\t\tadmit(std::as_const(frontier_));\n", ""),
+        ("include/journal/journal.h", "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart", "\t\t\tadmit(std::as_const(frontier_));\n\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart")], None, None,
+        "journal_host_test", ["compat_admit"]),
+    # A2: a closed group is reopened in the table before its record is admitted.
+    "shared-admit-after-reopen": ([("include/journal/journal.h",
+        "\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));\n\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n",
+        "\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));\n")], None, None,
+        "journal_host_test", ["compat_shared_admit"]),
+    # A2: a sealed header past a torn batch counts as damage whatever its version.
+    "later-header-unjudged": ("include/journal/journal.h",
+        "if (header_verifies(seal, at + i, header)) { judge(batch_format, header); return true; }", "if (header_verifies(seal, at + i, header)) { return true; }",
+        "journal_host_test", ["compat_later_header"]),
+    # A3: an unknown fragment type, a nonzero reserved byte, or a typed zero length reads as a gap.
+    "fragment-type-gap": ("include/journal/turn_log_format.h",
+        "type < framing::Full || type > framing::Last || header[3]", "header[3]",
+        "journal_host_test", ["compat_fragment_type"]),
+    "fragment-reserved-gap": ("include/journal/turn_log_format.h",
+        "|| type > framing::Last || header[3]) {", "|| type > framing::Last) {",
+        "journal_host_test", ["compat_fragment_reserved"]),
+    "fragment-end-gap": ("include/journal/turn_log_format.h",
+        "if (!framing::get16(header) || type < framing::Full", "if (type < framing::Full",
+        "journal_host_test", ["compat_fragment_end"]),
+    # A3: writers at a version other than their own.
+    "turn-log-writes-older": ("include/journal/turn_log_format.h",
+        "std::copy_n(magic.data(), 8, fixed);", "std::copy_n(\"RFTW0001\", 8, fixed);",
+        "journal_host_test", ["compat_writers"]),
+    "append-under-newer": ("include/journal/journal.h",
+        "\t\tif (!header_verifies(seal, offset, header)) { return 0; }\n\t\tjudge(batch_format, header);\n", "\t\tif (!header_verifies(seal, offset, header) || !batch_format.reads(*batch_format.version(header))) { return 0; }\n",
+        "journal_host_test", ["compat_writers"]),
 }
 
 def build(name, flags):
