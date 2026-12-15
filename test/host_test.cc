@@ -1232,7 +1232,9 @@ int main(int argc, char** argv) {
 		{"compat_batch", compat_batch}, {"compat_layout", compat_layout}, {"compat_table", compat_table}, {"compat_framing", compat_framing},
 		{"compat_artifacts", compat_artifacts}, {"compat_admit", compat_admit}, {"compat_shared_admit", compat_shared_admit}, {"compat_later_header", compat_later_header},
 		{"compat_fragment_type", compat_fragment_type}, {"compat_fragment_reserved", compat_fragment_reserved}, {"compat_fragment_end", compat_fragment_end},
-		{"compat_framing_fragment", compat_framing_fragment}, {"compat_writers", compat_writers}, {"compat_formats", compat_formats}};
+		{"compat_framing_fragment", compat_framing_fragment}, {"compat_writers", compat_writers},
+		{"compat_host_leftovers", compat_host_leftovers}, {"compat_shared_manifest", compat_shared_manifest}, {"compat_framing_shape", compat_framing_shape},
+		{"compat_fragment_split", compat_fragment_split}, {"compat_formats", compat_formats}};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }

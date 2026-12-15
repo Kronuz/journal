@@ -235,12 +235,15 @@ inline void judge_block(std::string_view fixed, const Stream& stream, std::uint6
 inline Header parse_header(std::string_view block, const Stream& stream, std::uint64_t index) {
 	Header header;
 	if (block.size() < (stream.manifests ? header_fixed : header_bytes(no_manifest))) { header.check = Check::cut; return header; }
+	// The envelope first: the count at 56 places the CRC, and a header it seals is judged before
+	// this version's shape rules, which a later version may change.
+	const auto sealed = header_bytes(get16(block.substr(56)));
+	const bool verifies = sealed <= block.size() && peek32(block.substr(sealed - 4)) == crc32c(block.substr(0, sealed - 4));
+	if (verifies) { judge_block(block, stream, index); }
 	header = header_shape(block, stream);
 	if (header.check != Check::ok) { return header; }
 	if (header.size > block.size()) { header.check = Check::cut; return header; }
-	if (peek32(block.substr(header.size - 4)) != crc32c(block.substr(0, header.size - 4))) { header.check = Check::bad; return header; }
-	judge_block(block, stream, index);
-	if (!names_block(block, stream, index)) { header.check = Check::bad; return header; }
+	if (!verifies || !names_block(block, stream, index)) { header.check = Check::bad; return header; }
 	header.epoch = peek64(block.substr(36));
 	return header;
 }
@@ -309,11 +312,12 @@ private:
 	void enter_block() {
 		char head[header_fixed], chunk[1024]; fetch(position_, head, header_fixed);
 		const std::string_view fixed(head, header_fixed);  // kept whole: the manifest reads reuse chunk
-		const auto header = header_shape(fixed, stream_);
-		if (header.check != Check::ok) { throw Corruption("invalid log block header"); }
+		// The envelope first, as parse_header: the count places the CRC, then the version is judged.
+		const auto size = header_bytes(get16(fixed.substr(56)));
+		if (size >= stream_.block_bytes) { throw Corruption("invalid log block header"); }
 		Checksum checksum; checksum.update(fixed);
 		char stored[4] = {};
-		const std::uint64_t end = position_ + header.size, sum = end - 4;
+		const std::uint64_t end = position_ + size, sum = end - 4;
 		for (std::uint64_t at = position_ + header_fixed; at < end;) {
 			const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(sizeof chunk, end - at));
 			fetch(at, chunk, n);
@@ -324,7 +328,9 @@ private:
 		}
 		if (checksum.value() != peek32(std::string_view(stored, 4))) { throw Corruption("invalid log block header"); }
 		judge_block(fixed, stream_, position_ / stream_.block_bytes);
-		if (!names_block(fixed, stream_, position_ / stream_.block_bytes) || peek64(fixed.substr(36)) != stream_.epoch) { throw Corruption("invalid log block header"); }
+		if (header_shape(fixed, stream_).check != Check::ok || !names_block(fixed, stream_, position_ / stream_.block_bytes) || peek64(fixed.substr(36)) != stream_.epoch) {
+			throw Corruption("invalid log block header");
+		}
 		position_ = end;
 	}
 	File& file_; Stream stream_; std::uint64_t position_;

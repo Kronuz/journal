@@ -131,6 +131,20 @@ void rftw0003() {
 	refuses(directory, [&] { d::read_record(*file, stream, 2 * d::data_bytes(small.block_bytes)); }, "RFTW", 3, 2, 2, "RFTW0003 at the record reader");
 }
 
+// Makes the first block of `loop`'s log RFTW0003, its sector current.
+void rftw0003_loop(const Directory& directory, std::uint32_t loop) {
+	std::string name;
+	for (const auto& entry : fs::directory_iterator(directory.path)) {
+		const auto log = j::host_detail::log_name(entry.path().filename().string());
+		if (log && log->loop == loop && (name.empty() || entry.path().filename().string() < name)) { name = entry.path().filename().string(); }
+	}
+	if (name.empty()) { throw std::runtime_error("no log for the loop"); }
+	const auto segment = *d::segment_number(j::host_detail::log_name(name)->inner);
+	auto bytes = slurp(directory / name);
+	if (d::verdict(bytes.data(), segment, 0) != d::Sector::current) { throw std::runtime_error("the loop's first sector is not current"); }
+	std::copy_n("RFTW0003", 8, bytes.data()); d::seal(bytes.data(), segment, 0); spit(directory / name, bytes);
+}
+
 // A1, the host: loop 1's log holds RFTW0003; loop 0's must not write its open record first.
 void rftw0003_host() {
 	Directory directory("rftw0003-host");
@@ -138,15 +152,7 @@ void rftw0003_host() {
 		auto io = std::make_shared<j::PosixIO>(directory.path, full);
 		j::Host host(io, identity, j::HostOptions{2, host_turns});
 	}
-	std::string name;
-	for (const auto& entry : fs::directory_iterator(directory.path)) {
-		const auto log = j::host_detail::log_name(entry.path().filename().string());
-		if (log && log->loop == 1 && (name.empty() || entry.path().filename().string() < name)) { name = entry.path().filename().string(); }
-	}
-	const auto segment = *d::segment_number(j::host_detail::log_name(name)->inner);
-	auto bytes = slurp(directory / name);
-	if (d::verdict(bytes.data(), segment, 0) != d::Sector::current) { throw std::runtime_error("loop 1's first sector is not current"); }
-	std::copy_n("RFTW0003", 8, bytes.data()); d::seal(bytes.data(), segment, 0); spit(directory / name, bytes);
+	rftw0003_loop(directory, 1);
 	refuses(directory, [&] {
 		auto io = std::make_shared<j::PosixIO>(directory.path, full); j::Host host(io, identity, j::HostOptions{2, host_turns});
 	}, "RFTW", 3, 2, 2, "RFTW0003 in a host's second loop");
@@ -241,6 +247,72 @@ void rjgt0002() {
 	refuses(directory, [&] { open_host(directory); }, "RJGT", 2, 1, 1, "RJGT0002 at a host's open");
 }
 
+// A1, the host's leftovers: an RFTW0003 log is judged before the open removes a pending file, a
+// stale shard or another generation's log, so the refusal leaves each in place.
+void host_leftovers() {
+	{
+		Directory directory("leftover-pending");
+		write_host(directory);
+		rftw0003_loop(directory, 0);
+		spit(directory / "layout.pending", "an uncommitted layout");
+		refuses(directory, [&] { open_host(directory); }, "RFTW", 3, 2, 2, "RFTW0003 beside a layout.pending");
+	}
+	{
+		Directory directory("leftover-log");
+		write_host(directory);
+		std::string name;
+		for (const auto& entry : fs::directory_iterator(directory.path)) {
+			if (j::host_detail::log_name(entry.path().filename().string())) { name = entry.path().filename().string(); break; }
+		}
+		fs::copy_file(directory / name, directory / (j::host_detail::log_prefix(2, 0) + j::host_detail::log_name(name)->inner));
+		rftw0003_loop(directory, 0);
+		refuses(directory, [&] { open_host(directory); }, "RFTW", 3, 2, 2, "RFTW0003 beside another generation's log");
+	}
+	Directory directory("leftover-shard");
+	write_host(directory);
+	const auto shard = *j::host_detail::shard_of(first(directory, "groups-"));
+	if (shard.second != 1) { throw std::runtime_error("the shard is not node 1"); }
+	for (std::uint64_t child : {2u, 3u}) { spit(directory / j::host_detail::shard_name({shard.first, child}), j::host_detail::encode_shard(identity, {})); }
+	rftw0003_loop(directory, 0);
+	refuses(directory, [&] { open_host(directory); }, "RFTW", 3, 2, 2, "RFTW0003 beside a stale shard");
+}
+
+// A2, a shared group: a closed group's KRNZJMC3 table record is refused before the reopen.
+void shared_manifest() {
+	Directory directory("shared-manifest");
+	{
+		auto io = std::make_shared<j::PosixIO>(directory.path, full);
+		j::Host host(io, identity, j::HostOptions{1, host_turns});
+		j::Store store(host, 7, limits);
+		store.create(identity);
+		auto& turns = host.driver_of(7);
+		while (!turns.idle()) { turns.commit(); }
+		while (!store.inventory_step(64).complete) {}
+		store.close();
+	}
+	bool patched = false;
+	for (const auto& entry : fs::directory_iterator(directory.path)) {
+		const auto shard = j::host_detail::shard_of(entry.path().filename().string());
+		if (!shard) { continue; }
+		auto entries = j::host_detail::decode_shard(slurp(entry.path()), identity, *shard);
+		auto found = entries.find(7);
+		if (found == entries.end()) { continue; }
+		auto& manifest = found->second.manifest;
+		manifest[7] = '3'; reseal_end(manifest, manifest.size());
+		spit(entry.path(), j::host_detail::encode_shard(identity, entries));
+		patched = true;
+	}
+	if (!patched) { throw std::runtime_error("no table entry for group 7"); }
+	auto io = std::make_shared<j::PosixIO>(directory.path, full);
+	j::Host host(io, identity, j::HostOptions{1, host_turns});
+	check(host.status(7) == j::GroupStatus::closed, "the table holds the group closed");
+	refuses(directory, [&] {
+		j::Store store(host, 7, limits);
+		store.recover([](std::uint64_t, std::string_view) {}, [](const j::Frontier&, j::ArtifactReader&, std::span<j::ArtifactReader>) {});
+	}, "KRNZJMC", 3, 1, 2, "a closed shared group's KRNZJMC3 table record");
+	check(host.status(7) == j::GroupStatus::closed, "the refused group stays closed");
+}
+
 // A1: a newer framing block in the middle of a stream, its header's CRC good.
 void strlog02() {
 	Directory directory("strlog02");
@@ -269,6 +341,33 @@ void strlog02() {
 	spit(directory / "manifest-1", bytes);
 	auto clean = read();
 	check(clean.tail == f::Tail::clean && clean.records.size() == offsets.size(), "the stream at its own version reads every record");
+}
+
+// A1: a sealed STRLOG02 block that differs from STRLOG01 past the envelope, where STRLOG01's shape
+// rules would call it damage: nonzero bytes 44-55, or a manifest count in a stream without them.
+void strlog02_shape() {
+	Directory directory("strlog02-shape");
+	const f::Stream stream{"STRLOG01", identity, 512, 7, 1, false};
+	f::Emitter emitter(stream, 0);
+	for (int r = 0; r < 12; ++r) { emitter.record(std::string(150 + r, static_cast<char>('a' + r))); }
+	const auto bytes = std::string(emitter.bytes());
+	std::optional<std::uint64_t> crossing;
+	for (const auto& record : f::scan(bytes, stream).records) { if (record.offset < 2 * 512 && record.end > 2 * 512) { crossing = record.offset; } }
+	if (!crossing) { throw std::runtime_error("no record crosses into block 2"); }
+	j::PosixIO io(directory.path, full);
+	auto scan = [&] { auto file = io.open_existing("manifest-1"); f::scan(f::read_file(*file), stream); };
+	auto reader = [&] { auto file = io.open_existing("manifest-1"); f::read_record(*file, stream, *crossing); };
+	for (auto [at, count] : {std::pair<std::size_t, std::uint16_t>{44, f::no_manifest}, {52, f::no_manifest}, {0, 0}}) {
+		auto newer = bytes;
+		newer[2 * 512 + 7] = '2';
+		if (at) { newer[2 * 512 + at] = 1; }
+		f::store(newer.data() + 2 * 512 + 56, count, 2);
+		reseal_end(newer, 2 * 512 + f::header_bytes(count), 2 * 512);
+		spit(directory / "manifest-1", newer);
+		const auto what = at ? "STRLOG02 with byte " + std::to_string(at) + " set" : std::string("STRLOG02 with a manifest count");
+		refuses(directory, scan, "STRLOG", 2, 1, 1, what + ", at the scan");
+		refuses(directory, reader, "STRLOG", 2, 1, 1, what + ", at the record reader");
+	}
 }
 
 // A checkpointed owned journal; returns its checkpoint's artifact name.
@@ -396,6 +495,55 @@ void fragment_type() { corrupt_fragment("type", false, 2, 5); }
 void fragment_reserved() { corrupt_fragment("reserved", false, 3, 1); }
 void fragment_end() { corrupt_fragment("end", true, 2, static_cast<char>(f::Full)); }
 
+// A3: a fragment header split across two sectors by a power cut, `kept` of its bytes in the old
+// shared sector (zeros past the previous turn) and the rest in the new next one, is a tear: the
+// log recovers the turn before it. Each split: 1/3, 2/2, 3/1.
+void fragment_split() {
+	const j::TurnLogOptions options{16 * 1024, 1024, 1};  // two sectors per block
+	// The byte at data position `position` of block 0.
+	auto data = [](std::string_view bytes, std::size_t position) { return static_cast<std::uint8_t>(bytes[position / d::sector_data * d::sector_bytes + position % d::sector_data]); };
+	auto record = [](std::uint64_t sequence, std::size_t bytes) { return std::vector{j::TurnRecord{1, sequence, j::TurnRecordKind::Batch, std::string(bytes, 'a'), sequence - 1}}; };
+	// Where block 0's data ends after the open record and one turn of a 16-byte record.
+	std::size_t probe = 0;
+	{
+		Directory directory("fragment-split-probe");
+		j::PosixIO io(directory.path, full); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLog log(io, identity, recovered, options);
+		log.append(record(1, 16));
+		const auto bytes = slurp(directory / first(directory, "turns-"));
+		probe = d::header_bytes(f::get16(std::string_view(bytes).substr(56)));
+		while (auto length = data(bytes, probe) | data(bytes, probe + 1) << 8) { probe += d::fragment_header + length; }
+	}
+	for (std::size_t kept = 1; kept < d::fragment_header; ++kept) {
+		Directory directory("fragment-split-" + std::to_string(kept));
+		const auto at = d::sector_data - kept, payload = 16 + at - probe;
+		std::string name, first_turn, both;
+		{
+			j::PosixIO io(directory.path, full); auto owner = io.acquire_owner(true);
+			j::TurnRecovery recovered; j::TurnLog log(io, identity, recovered, options);
+			log.append(record(1, payload));
+			name = first(directory, "turns-"); first_turn = slurp(directory / name);
+			log.append(record(2, 100));
+			both = slurp(directory / name);
+		}
+		if (data(first_turn, at) || data(first_turn, at + 2) || data(both, at + 2) != f::Full || d::verdict(both.data() + d::sector_bytes, segment_of(name), 1) != d::Sector::current) {
+			throw std::runtime_error("the second turn's first fragment header does not start at data byte " + std::to_string(at));
+		}
+		auto torn = both;
+		torn.replace(0, d::sector_bytes, first_turn.substr(0, d::sector_bytes));  // the old shared sector survives the cut
+		spit(directory / name, torn);
+		std::string got = "nothing"; std::vector<j::TurnRecord> records;
+		try {
+			j::PosixIO io(directory.path, full); auto owner = io.acquire_owner(false);
+			j::TurnRecovery recovered; j::TurnLog log(io, identity, recovered, options);
+			records = recovered.groups[1];
+		} catch (const std::exception& error) { got = error.what(); }
+		check(records.size() == 1 && records[0].sequence == 1 && records[0].payload == std::string(payload, 'a'),
+			"a fragment header split " + std::to_string(kept) + "/" + std::to_string(d::fragment_header - kept) + " across sectors is a tear: the turn before it recovers (got " +
+			(records.empty() ? got : std::to_string(records.size()) + " records") + ")");
+	}
+}
+
 // A3: the framing's fragment CRC covers its type and reserved byte, so an unknown one there whose
 // CRC verifies is damage, never a torn tail.
 void framing_fragment() {
@@ -491,4 +639,8 @@ void compat_fragment_end() { compat::fragment_end(); }
 void compat_framing_fragment() { compat::framing_fragment(); }
 void compat_writers() { compat::writer_versions(); }
 void compat_formats() { compat::formats(); }
+void compat_host_leftovers() { compat::host_leftovers(); }
+void compat_shared_manifest() { compat::shared_manifest(); }
+void compat_framing_shape() { compat::strlog02_shape(); }
+void compat_fragment_split() { compat::fragment_split(); }
 }  // namespace

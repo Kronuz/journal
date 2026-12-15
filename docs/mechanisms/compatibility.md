@@ -40,7 +40,9 @@ decoder in a window is kept for the major.
 | Group table shard | `RJGT`, 4 | 1-1 | as the layout |
 | Framing block (`framing.h`), e.g. strata's `STRLOG01` | the stream magic's trailing digits are its version, the only one read | the stream's | the block header's bytes 0-35 (magic, identity, segment, block), the count at 56 and the CRC-32C at the header's end |
 
-A later version may change anything past its envelope. The check in an envelope is the one that
+A later version may change anything past its envelope. A manifest or a layout is read whole to
+judge it only up to 64 KiB (`judged_manifest_size`, `judged_bytes`): a sealed one of another
+version larger than that reads as `Corruption`, so a later version keeps either within that size. The check in an envelope is the one that
 seals the magic at any version: a version is judged only where it passes, so damage there stays
 damage. The data file header, the artifact and the seal have no check at a place every version
 shares (their header CRC moves with the header's size), so their magic alone decides, and a
@@ -57,15 +59,20 @@ checkpoint generation's; this build writes both. It reads `KRNZART1` artifacts a
   still reaches the judge. The scan reads every block of every segment before `TurnLog` writes its
   open record, and `TurnLog::read` (a re-partition's) writes nothing. `RecordReader` judges each
   block it enters.
-- **Fragments.** Fragment types and the reserved byte are closed within a version. On a current
-  sector under `RFTW0002`, a fragment header is all zeros (the data's end) or a fragment of type 1
-  to 4 with a zero reserved byte and a nonzero length; anything else is `Corruption`, never a gap.
+- **Fragments.** Fragment types and the reserved byte are closed within a version. A fragment
+  header wholly inside one current sector under `RFTW0002` is all zeros (the data's end) or a
+  fragment of type 1 to 4 with a zero reserved byte and a nonzero length; anything else is
+  `Corruption`, never a gap. A header that spans two sectors is not judged so: a power cut can
+  leave the old shared sector's zeros beside the next sector's new bytes, a tear that reads as
+  length 0 and type 1, and its own parse ends the data there as before.
   In the framing the fragment's CRC covers its type and reserved byte, so an unknown one there
   whose CRC verifies is `Tail::damage`, never torn.
-- **Host.** `Host::open` judges the layout and every table shard, leftovers included, before it
-  removes a pending file or a stale shard. Every loop's log recovers before any loop writes its
-  open record (`TurnLog::Deferred`, `TurnDriver::start`), so a newer block in one loop leaves the
-  others unwritten. A re-partition reads every old log before it writes a new one.
+- **Host.** `Host::open` judges everything stored before it changes a name: the layout, every
+  table shard (leftovers included), and every loop's log of the stored generation, each driver
+  recovering without writing (`TurnLog::Deferred`), or, at a re-partition, each old log read
+  whole. Only then does it remove pending files, stale shards and other generations' logs, and
+  only then does any loop write its open record (`TurnDriver::start`), so a newer block in one
+  loop leaves the directory as it was found.
 - **Journal.** `recover` judges the manifest (before its size), the data file header, each
   artifact and seal it restores, and each batch header it meets, a sealed header past a torn batch
   included, before it writes the last batch again, syncs, or reports a tail for the first append
@@ -76,10 +83,12 @@ checkpoint generation's; this build writes both. It reads `KRNZART1` artifacts a
   the versions the frontier names are judged, before any artifact is read, any batch replayed or
   any byte written; `admit` refuses the frontier's identity by throwing. For a shared group it
   sees the checkpoint record before a closed group's table entry is reopened.
-- **Framing.** `parse_header` judges a sealed header of the stream's segment and block before it
-  compares the magic, so `scan` refuses a newer block at block 0 or mid-log before the tail rule,
-  and when the scan stops early it judges every later block header too. `RecordReader` judges each
-  block it enters.
+- **Framing.** `parse_header` reads the envelope first: the count at 56 places the CRC, and a
+  header that CRC seals, of the stream's segment and block, is judged before any rule of the
+  version this build reads (bytes 44-55 zero without a manifest, a count only where the stream
+  carries manifests, the size bound) and before it compares the magic. So `scan` refuses a newer
+  block at block 0 or mid-log before the tail rule, and when the scan stops early it judges every
+  later block header too. `RecordReader` judges each block it enters the same way.
 
 ## Writers
 
@@ -101,5 +110,9 @@ new one. A writer that then meets an older declared version rolls the stream ove
 `compat_data_file`, `compat_batch`, `compat_layout`, `compat_table`, `compat_framing` mid-stream,
 `compat_artifacts`), each refused by name with the directory byte-identical; `compat_admit` and
 `compat_shared_admit`; `compat_later_header`; `compat_fragment_type`, `_reserved` and `_end`;
+`compat_fragment_split` (a header torn across sectors at each split recovers as a tear);
+`compat_host_leftovers` (an `RFTW0003` log beside a pending layout, another generation's log, or a
+stale shard, each left in place); `compat_shared_manifest` (a closed group's `KRNZJMC3` table
+record); `compat_framing_shape` (`STRLOG02` differing past the envelope);
 `compat_framing_fragment`; `compat_writers`; `compat_formats`. `test/mutants.py` holds a mutant per
 judge and rule.

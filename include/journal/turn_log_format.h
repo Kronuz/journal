@@ -125,9 +125,11 @@ inline void judge_block(std::string_view fixed, const Identity& identity, std::u
 		judge(format, fixed.substr(0, 8));
 	}
 }
-// A fragment header on a current sector is all zeros, the data's end, or one of this version's
-// fragments: types and the reserved byte are closed within a version (R1 item 1), so anything else
-// is corrupt, never a gap.
+// A fragment header wholly inside one current sector is all zeros, the data's end, or one of this
+// version's fragments: types and the reserved byte are closed within a version (R1 item 1), so
+// anything else is corrupt, never a gap. One that spans two sectors may be a tear, the old sector's
+// zeros beside the new one's bytes, so its own parse decides as before.
+inline constexpr bool within_sector(std::size_t position) { return position % sector_data + fragment_header <= sector_data; }
 inline void judge_fragment(std::string_view header) {
 	const auto type = static_cast<std::uint8_t>(header[2]);
 	if (std::all_of(header.begin(), header.begin() + fragment_header, [](char c) { return c == '\0'; })) { return; }
@@ -481,7 +483,7 @@ inline void scan_segment(File& file, const Identity& identity, const TurnLogOpti
 		std::size_t position = header_bytes(count);
 		while (block - position >= fragment_header + 1) {
 			auto check = need(first_sector, position, fragment_header);
-			if (check == Sector::current) { judge_fragment(view.substr(position, fragment_header)); }
+			if (check == Sector::current && within_sector(position)) { judge_fragment(view.substr(position, fragment_header)); }
 			const std::size_t length = check == Sector::current ? framing::get16(view.substr(position)) : 0;
 			const auto type = check == Sector::current ? static_cast<std::uint8_t>(view[position + 2]) : 0;
 			const bool parses = length && fragment_header + length <= block - position && type >= framing::Full && type <= framing::Last && !view[position + 3];

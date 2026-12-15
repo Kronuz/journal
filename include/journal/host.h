@@ -677,42 +677,35 @@ private:
 		// every removal this open makes on what it reads (docs/mechanisms/record-order.md, T13).
 		io_->order_files_and_directory({});
 		auto names = scan();
-		// The layout and every shard are judged before the open changes a name: a version this
-		// build does not read is refused with the directory as it found it (compatibility.md).
+		// Everything stored is judged before the open changes a name: the layout, every shard and
+		// every log of the stored generation. A version this build does not read is refused with
+		// the directory as it found it (compatibility.md); leftovers go after.
 		std::uint32_t stored = options_.loops;
 		if (names.layout) { std::tie(stored, generation_) = host_detail::decode_layout(host_detail::read_file(*io_, host_detail::layout_name, host_detail::judged_bytes), identity_); }
 		auto table = read_table(names);
-		for (const auto& name : names.pending) { io_->remove(name); }
-		if (!names.pending.empty()) { io_->sync_directory(); }
-		if (!names.layout) {
-			if (!names.shards.empty() || !logs_.empty()) { throw Corruption("host directory without its layout"); }
-			generation_ = 1;
-			host_detail::replace_file(*io_, std::string(host_detail::layout_name), host_detail::encode_layout(identity_, stored, generation_));
-		}
-		load_table(table);
-		// Logs of another generation are leftovers: an unfinished re-partition's, or the old
-		// generation's that its commit had not yet removed.
-		bool removed = false;
-		for (auto it = logs_.begin(); it != logs_.end();) {
-			if (it->first.first == generation_) { ++it; continue; }
-			for (const auto& inner : it->second) { io_->remove(host_detail::log_prefix(it->first.first, it->first.second) + inner); }
-			removed = true; it = logs_.erase(it);
-		}
-		if (removed) { io_->sync_directory(); }
+		if (!names.layout && (!names.shards.empty() || !logs_.empty())) { throw Corruption("host directory without its layout"); }
+		if (!names.layout) { generation_ = 1; }  // its layout is written once the leftovers are gone
+		adopt_table(table);
 		loops_ = stored;
-		if (stored != options_.loops) { repartition(); }
-		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
-		// Every loop's log recovers, and so is judged, before any loop writes; each driver's
-		// recovery then stores its verdict before the driver writes its open record.
 		auto groups = known(loops_);
-		for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
-		for (std::uint32_t loop = 0; loop < loops_; ++loop) {
-			auto view = loop_io(generation_, loop);
-			loop_views_.push_back(view);
-			drivers_.push_back(std::make_unique<TurnDriver>(*view, identity_, options_.turns, groups[loop], TurnLog::deferred));
-			drivers_.back()->retire_with([this](std::uint64_t group) { return retired_floor(group); });
-			drivers_.back()->before_turn([this, loop] { commit_transitions(loop); });
+		if (stored != options_.loops) {
+			// A re-partition reads every old log, and so judges it, before it writes a target log.
+			for (std::uint32_t loop = 0; loop < loops_; ++loop) { TurnLog::read(*loop_io(generation_, loop), identity_, options_.turns, groups[loop]); }
+		} else {
+			// Every loop's log recovers, and so is judged, before any loop writes; each driver's
+			// recovery then stores its verdict before the driver writes its open record.
+			for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
+			start_drivers(groups);
 		}
+		remove_leftovers(names, table);
+		if (!names.layout) { host_detail::replace_file(*io_, std::string(host_detail::layout_name), host_detail::encode_layout(identity_, stored, generation_)); }
+		if (stored != options_.loops) {
+			repartition();
+			groups = known(loops_);
+			for (auto& loop : groups) { loop.settle = [this](const TurnRecovery& recovered) { settle_damage(recovered); }; }
+			start_drivers(groups);
+		}
+		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
 		for (std::uint32_t loop = 0; loop < loops_; ++loop) { drivers_[loop]->start(groups[loop]); }
 		started_ = true;
 		// A bounded group's table entry stores its bound before anything serves, so the bound
@@ -759,14 +752,37 @@ private:
 		}
 		return table;
 	}
-	// Removes the leftovers read_table found and keeps what stands.
-	void load_table(std::map<std::uint32_t, Slot>& table) {
-		bool removed = false;
+	// Keeps what read_table found standing; its leftovers stay until remove_leftovers.
+	void adopt_table(std::map<std::uint32_t, Slot>& table) {
 		for (auto& [slot, read] : table) {
-			for (auto node : read.stale) { io_->remove(host_detail::shard_name({slot, node})); removed = true; }
 			damaged_[slot] = std::move(read.damaged);
 			shards_[slot].merge(read.entries);
 			nodes_[slot] = std::move(read.kept);
+		}
+	}
+	// Each loop's driver of the current generation, recovered without writing (TurnLog::deferred).
+	void start_drivers(std::vector<TurnLogGroups>& groups) {
+		for (std::uint32_t loop = 0; loop < loops_; ++loop) {
+			auto view = loop_io(generation_, loop);
+			loop_views_.push_back(view);
+			drivers_.push_back(std::make_unique<TurnDriver>(*view, identity_, options_.turns, groups[loop], TurnLog::deferred));
+			drivers_.back()->retire_with([this](std::uint64_t group) { return retired_floor(group); });
+			drivers_.back()->before_turn([this, loop] { commit_transitions(loop); });
+		}
+	}
+	// Removes what an interrupted commit or re-partition left, once everything stored is judged:
+	// pending files, stale shards, and logs of another generation (an unfinished re-partition's, or
+	// the old generation's that its commit had not yet removed).
+	void remove_leftovers(const Names& names, const std::map<std::uint32_t, Slot>& table) {
+		bool removed = false;
+		for (const auto& name : names.pending) { io_->remove(name); removed = true; }
+		for (const auto& [slot, read] : table) {
+			for (auto node : read.stale) { io_->remove(host_detail::shard_name({slot, node})); removed = true; }
+		}
+		for (auto it = logs_.begin(); it != logs_.end();) {
+			if (it->first.first == generation_) { ++it; continue; }
+			for (const auto& inner : it->second) { io_->remove(host_detail::log_prefix(it->first.first, it->first.second) + inner); }
+			removed = true; it = logs_.erase(it);
 		}
 		if (removed) { io_->sync_directory(); }
 	}
@@ -833,9 +849,7 @@ private:
 	// lives in one old log and reads back in sequence order, so none is lost or reordered.
 	void repartition() {
 		std::set<std::uint64_t> lost;
-		auto groups = known(loops_);
-		// Every old log is read, and so judged, before a target log is written (compatibility.md).
-		for (std::uint32_t loop = 0; loop < loops_; ++loop) { TurnLog::read(*loop_io(generation_, loop), identity_, options_.turns, groups[loop]); }
+		auto groups = known(loops_);  // open() has read, and so judged, every old log
 		const auto next = generation_ + 1;
 		// A turn never crosses a segment: a quarter of one, counting each record's framing.
 		const auto budget = options_.turns.segment_bytes / 4;

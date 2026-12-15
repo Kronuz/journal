@@ -353,7 +353,7 @@ MUTANTS = {
         "\tjudge_sealed(table_format, bytes);\n", "",
         "journal_host_test", ["compat_table"]),
     "framing-unjudged": ("include/journal/framing.h",
-        "\tjudge_block(block, stream, index);\n", "",
+        "if (verifies) { judge_block(block, stream, index); }", "",
         "journal_host_test", ["compat_framing"]),
     # Each loop starts as it recovers: loop 0 writes its open record before loop 1's newer log refuses.
     "host-loops-not-deferred": ([("include/journal/host.h", "groups[loop], TurnLog::deferred));", "groups[loop]));"),
@@ -382,6 +382,19 @@ MUTANTS = {
     "fragment-end-gap": ("include/journal/turn_log_format.h",
         "if (!framing::get16(header) || type < framing::Full", "if (type < framing::Full",
         "journal_host_test", ["compat_fragment_end"]),
+    # A3: a fragment header split across sectors is judged: a power-cut tear reads as corrupt.
+    "fragment-split-judged": ("include/journal/turn_log_format.h",
+        "check == Sector::current && within_sector(position)", "check == Sector::current",
+        "journal_host_test", ["compat_fragment_split"]),
+    # A1: the host removes its leftovers before it judges every loop's log.
+    "leftovers-before-judge": ([("include/journal/host.h", "\t\tremove_leftovers(names, table);\n", ""),
+        ("include/journal/host.h", "\t\tadopt_table(table);\n", "\t\tremove_leftovers(names, table);\n\t\tadopt_table(table);\n")], None, None,
+        "journal_host_test", ["compat_host_leftovers"]),
+    # A1: the framing applies its version's shape rules before it judges the version.
+    "framing-shape-first": ([("include/journal/framing.h", "if (verifies) { judge_block(block, stream, index); }", ""),
+        ("include/journal/framing.h", "if (!verifies || !names_block(block, stream, index)) { header.check = Check::bad; return header; }",
+         "if (!verifies) { header.check = Check::bad; return header; }\n\tjudge_block(block, stream, index);\n\tif (!names_block(block, stream, index)) { header.check = Check::bad; return header; }")], None, None,
+        "journal_host_test", ["compat_framing_shape"]),
     # A3: writers at a version other than their own.
     "turn-log-writes-older": ("include/journal/turn_log_format.h",
         "std::copy_n(magic.data(), 8, fixed);", "std::copy_n(\"RFTW0001\", 8, fixed);",
