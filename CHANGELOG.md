@@ -6,6 +6,14 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-16
+
+### Fixed
+
+- A shared `Store::recover` of a closed group reopens it in the table only after `admit` and the
+  checkpoint's `restore` accept it: a `restore` refusal (an `Unsupported` artifact version, a
+  `Corruption`) used to leave the group reopened ([docs/mechanisms/compatibility.md](docs/mechanisms/compatibility.md)).
+
 ## 2026-12-14
 
 ### Added

@@ -329,9 +329,128 @@ std::uint64_t run(std::uint64_t seed, std::uint64_t cut, unsigned rounds) {
 	} catch (const std::exception& error) { check(false, at + ": " + error.what()); }
 	return operations;
 }
+
+// A closed group's recovery judges the table's record (admit) and its checkpoint (restore) before
+// the reopen changes the table (docs/mechanisms/compatibility.md, "Admission"): a refusal leaves
+// the entry closed and every file as it was, through another group's table commit and a host
+// restart, and the caller's next, accepting recovery reopens the group once with its state.
+enum class Refusal { restore, admit, hard };
+using Files = std::map<std::string, std::string>;
+Files files(fl::filesystem& disk) {
+	Files bytes;
+	for (const auto& name : disk.list("host")) { bytes.emplace(name, std::string(disk.view("host/" + name))); }
+	return bytes;
+}
+std::unique_ptr<j::Host> open_host(fl::filesystem& disk) {
+	return std::make_unique<j::Host>(std::make_shared<fl::io>(disk, "host"), log_identity, j::HostOptions{1, options});
+}
+void commit(j::Host& host) { auto& turns = host.driver(0); while (!turns.idle()) { turns.commit(); } }
+// The fields the table stores, compared by value.
+bool same(const std::optional<j::GroupEntry>& a, const std::optional<j::GroupEntry>& b) {
+	return a && b && a->incarnation == b->incarnation && a->state == b->state && a->mark == b->mark && a->high == b->high && a->base == b->base &&
+		a->manifest == b->manifest && !a->in_doubt && !b->in_doubt;
+}
+std::string bundle_bytes(j::ArtifactReader& bundle) {
+	std::string bytes(static_cast<std::size_t>(bundle.descriptor().length), '\0');
+	for (std::size_t at = 0; at < bytes.size();) { at += bundle.read_at(at, std::span<char>(bytes.data() + at, bytes.size() - at)); }
+	return bytes;
+}
+// Group 9's first record, which commits its table entry before the turn carrying it.
+void create_other(j::Host& host) {
+	j::Store other(host, 9, limits);
+	other.create(identity(9));
+	commit(host);
+}
+// The group's batches recovered: its checkpoint's, then those replayed; its frontier in `frontier`.
+std::vector<std::string> recover_group(j::Host& host, std::unique_ptr<j::Store>& store, j::Frontier& frontier) {
+	std::vector<std::string> state, replayed;
+	store = std::make_unique<j::Store>(host, 7, limits);
+	frontier = store->recover([&](std::uint64_t, std::string_view bytes) { replayed.emplace_back(bytes); },
+		[&](const j::Frontier&, j::ArtifactReader& bundle, std::span<j::ArtifactReader>) { state = decode(bundle_bytes(bundle)); });
+	state.insert(state.end(), replayed.begin(), replayed.end());
+	commit(host);
+	return state;
+}
+void reopen_judged(Refusal kind) {
+	const std::string name = kind == Refusal::restore ? "restore" : kind == Refusal::admit ? "admit" : "hard state";
+	const std::vector<std::string> covered = kind == Refusal::hard ? std::vector<std::string>{} : std::vector<std::string>{"a1"};
+	fl::filesystem disk;
+	disk.make_directory("host");
+	{
+		auto host = open_host(disk);
+		j::Store store(*host, 7, limits);
+		store.create(identity(7));
+		commit(*host);
+		while (!store.inventory_step(64).complete) {}
+		if (kind != Refusal::hard) {
+			auto append = store.begin_append(std::move(*store.reserve_append(j::AdmissionClass::Normal, 2)), "a1");
+			commit(*host); append->result();
+			auto id = store.reserve_replacement(1024, 1u << 20);
+			store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, "application"); store.finish_artifact(*id);
+			store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, encode(covered)); store.finish_artifact(*id);
+			auto publication = store.begin_publication(*id, store.frontier().sequence);
+			commit(*host); publication->result();
+		}
+		store.close(kind == Refusal::hard ? "hard" : "");
+	}
+	fl::filesystem control = disk.snapshot();  // the same host where no recovery was refused
+	auto host = open_host(disk);
+	check(host->status(7) == j::GroupStatus::closed, name + ": the table holds the group closed");
+	const auto entry = host->entry(7);
+	check(entry && entry->state == j::GroupState::closed && !entry->manifest.empty(), name + ": the table's entry holds the closed record");
+	const auto before = files(disk);
+	std::optional<j::Identity> admitted; bool restored = false, refused = false;
+	try {
+		j::Store store(*host, 7, limits);
+		store.recover([](std::uint64_t, std::string_view) { throw std::logic_error("a closed group replays no batch"); },
+			[&](const j::Frontier&, j::ArtifactReader&, std::span<j::ArtifactReader>) { restored = true; throw std::runtime_error("refused"); },
+			[&](const j::Frontier& frontier) {
+				admitted = frontier.identity;
+				check(frontier.closed == (kind == Refusal::hard ? "hard" : ""), name + ": admit sees the record's closed hard state");
+				if (kind != Refusal::restore) { throw std::runtime_error("refused"); }
+			});
+	} catch (const std::runtime_error& error) { refused = std::string_view(error.what()) == "refused"; }
+	check(refused && admitted == identity(7) && restored == (kind == Refusal::restore), name + ": the recovery is refused by its judge");
+	check(host->status(7) == j::GroupStatus::closed && same(host->entry(7), entry), name + ": the refusal leaves the table entry closed");
+	check(files(disk) == before, name + ": the refusal leaves every file byte-identical");
+	create_other(*host);
+	auto twin = open_host(control);
+	create_other(*twin);
+	check(host->status(7) == j::GroupStatus::closed && same(host->entry(7), entry), name + ": another group's table commit leaves the entry closed");
+	check(files(disk) == files(control), name + ": another group's table commit writes what it writes with no refusal before it");
+	host.reset(); twin.reset();
+	check(files(disk) == files(control), name + ": the host's end leaves the files as with no refusal");
+	host = open_host(disk); twin = open_host(control);
+	check(host->status(7) == j::GroupStatus::closed && same(host->entry(7), entry), name + ": after a host restart the table holds the entry closed");
+	check(files(disk) == files(control), name + ": a host restart reads the files as with no refusal");
+	twin.reset();
+	// The caller's next recovery accepts: one reopen, the checkpoint's state, and it carries on.
+	std::unique_ptr<j::Store> store;
+	j::Frontier frontier;
+	auto state = recover_group(*host, store, frontier);
+	const auto reopened = host->entry(7);
+	check(state == covered && frontier.closed == (kind == Refusal::hard ? "hard" : "") && frontier.identity == identity(7), name + ": the accepted recovery restores the checkpoint's state");
+	check(host->status(7) == j::GroupStatus::stored && reopened && reopened->state == j::GroupState::open && reopened->incarnation == entry->incarnation &&
+		reopened->base == entry->base && reopened->manifest == entry->manifest, name + ": the accepted recovery reopens the group's incarnation once");
+	auto append = store->begin_append(std::move(*store->reserve_append(j::AdmissionClass::Normal, 2)), "b1");
+	commit(*host); append->result();
+	store.reset(); host.reset();
+	host = open_host(disk);
+	state = recover_group(*host, store, frontier);
+	auto expected = covered; expected.push_back("b1");
+	check(state == expected, name + ": a restarted host recovers the reopened group's append");
+	store.reset();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+	if (argc > 1 && std::string_view(argv[1]) == "reopen_judged") {
+		for (auto kind : {Refusal::restore, Refusal::admit, Refusal::hard}) {
+			try { reopen_judged(kind); } catch (const std::exception& error) { check(false, std::string("reopen_judged: ") + error.what()); }
+		}
+		std::cout << "reopen_judged: " << checks << " checks, " << failures << " failures\n";
+		return failures ? 1 : 0;
+	}
 	const std::uint64_t seeds = argc > 1 ? std::stoull(argv[1]) : 3;
 	// `shared_store_test N sync` or `N tasks` runs one driver; both by default.
 	const std::string only = argc > 2 ? argv[2] : "";

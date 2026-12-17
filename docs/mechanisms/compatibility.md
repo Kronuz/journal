@@ -81,8 +81,12 @@ checkpoint generation's; this build writes both. It reads `KRNZART1` artifacts a
   fail), so a refusal at a later batch discards what they built.
 - **Admission.** `recover(replay, restore, admit)` (and the `Store`'s) calls `admit(frontier)` once
   the versions the frontier names are judged, before any artifact is read, any batch replayed or
-  any byte written; `admit` refuses the frontier's identity by throwing. For a shared group it
-  sees the checkpoint record before a closed group's table entry is reopened.
+  any byte written; `admit` refuses the frontier's identity by throwing. For a shared group
+  closed into the table, every judge runs before the table changes: `admit` sees the table's
+  checkpoint record, the checkpoint's `restore` reads its artifacts, and only then does
+  `Host::reopen_group` reopen the entry and the record get staged again. A refusal from either
+  leaves the entry closed and every file byte-identical, through later table commits and a Host
+  restart (`journal_shared_store_test reopen_judged`; mutant `reopen-before-restore`).
 - **Framing.** `parse_header` reads the envelope first: the count at 56 places the CRC, and a
   header that CRC seals, of the stream's segment and block, is judged before any rule of the
   version this build reads (bytes 44-55 zero without a manifest, a count only where the stream

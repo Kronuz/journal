@@ -684,7 +684,8 @@ private:
 	// live records read back by position (TurnLog::live).
 	// A group the table holds closed, or one reopened before its first record became durable,
 	// starts from the table's checkpoint record: no turn log is read, and that record is staged
-	// again as the group's first, so its loop holds the group again.
+	// again as the group's first, so its loop holds the group again. Every judge (admit, the
+	// checkpoint's restore) runs before the reopen changes the table (docs/mechanisms/compatibility.md).
 	template <class Replay, class Restore, class Admit>
 	Frontier recover_shared(Replay& replay, Restore& restore, Admit& admit) {
 		try {
@@ -700,12 +701,11 @@ private:
 			std::vector<TurnRecord> live;
 			if (released) { live = turns_->live(group_); }
 			if (!turns_->has_group(group_) && !released) {
-				// The table's record is judged and admitted before the reopen changes the table.
-				admit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));
-				if (status == GroupStatus::closed) { host_->reopen_group(group_); }
 				const auto entry = host_->entry(group_);
+				admit(std::as_const(frontier_ = decode_manifest(entry->manifest)));
 				owner_->lock = io_.acquire_owner(false);
 				restore_checkpoint(entry->manifest, restore);
+				if (status == GroupStatus::closed) { host_->reopen_group(group_); }
 				// The table's record covers through its base; it follows what the closed incarnation retired.
 				record_sequence_ = std::max(entry->base, turns_->retired(group_));
 				turns_->stage(TurnRecord{group_, ++record_sequence_, TurnRecordKind::Checkpoint, entry->manifest, entry->base});

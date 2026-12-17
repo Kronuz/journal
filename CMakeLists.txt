@@ -128,6 +128,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME journal_shared_store_${d} COMMAND journal_shared_store_test 3 ${d})
 		set_tests_properties(journal_shared_store_${d} PROPERTIES TIMEOUT 600)
 	endforeach()
+	# A closed group's refused recovery leaves the table and files as they were (reopen after the judges).
+	add_test(NAME journal_shared_store_reopen_judged COMMAND journal_shared_store_test reopen_judged)
+	set_tests_properties(journal_shared_store_reopen_judged PROPERTIES TIMEOUT 120)
 	# T8: the shared journal's decoders, replayed over seeded inputs; libFuzzer with JOURNAL_FUZZ.
 	add_executable(journal_fuzz_replay fuzz/fuzz_turn_log.cc fuzz/replay.cc)
 	target_link_libraries(journal_fuzz_replay PRIVATE journal::journal faultlab::faultlab)

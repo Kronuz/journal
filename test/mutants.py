@@ -65,6 +65,12 @@ MUTANTS = {
         "\t\t\tstd::uint64_t incarnation, serial, high;\n",
         "\t\t\tif (group) { return io->scan_directory(); }\n\t\t\tstd::uint64_t incarnation, serial, high;\n",
         "journal_host_test", ["census"]),
+    # A closed group reopened in the table before its checkpoint's restore judges it: a refused
+    # restore leaves the group open.
+    "reopen-before-restore": ("include/journal/journal.h",
+        "\t\t\t\trestore_checkpoint(entry->manifest, restore);\n\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n",
+        "\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\trestore_checkpoint(entry->manifest, restore);\n",
+        "journal_shared_store_test", ["reopen_judged"]),
     # A closed group recovered from its loop's log, not the table.
     "reopen-from-log": ("include/journal/journal.h",
         "\t\t\tif (!turns_->has_group(group_)) {\n\t\t\t\tif (turns_->holds(group_))",
