@@ -369,6 +369,7 @@ std::vector<std::string> recover_group(j::Host& host, std::unique_ptr<j::Store>&
 		[&](const j::Frontier&, j::ArtifactReader& bundle, std::span<j::ArtifactReader>) { state = decode(bundle_bytes(bundle)); });
 	state.insert(state.end(), replayed.begin(), replayed.end());
 	commit(host);
+	while (!store->inventory_step(64).complete) {}
 	return state;
 }
 void reopen_judged(Refusal kind) {
