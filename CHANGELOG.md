@@ -14,6 +14,13 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   checkpoint's `restore` accept it: a `restore` refusal (an `Unsupported` artifact version, a
   `Corruption`) used to leave the group reopened ([docs/mechanisms/compatibility.md](docs/mechanisms/compatibility.md)).
 
+## 2026-12-15
+
+### Changed
+
+- Pins completion at c4d6fab and faultlab at b07c702: completion's `LinuxCompletionPolicy` is now
+  `CompletionPolicy { Automatic, RequireNative, Fallback }`, and the bench and tests use the new name.
+
 ## 2026-12-14
 
 ### Added

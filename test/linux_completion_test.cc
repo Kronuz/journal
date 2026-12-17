@@ -116,7 +116,7 @@ void permanent_faults(const std::filesystem::path &directory) {
 			auto owner = io->acquire_owner(true);
 			std::shared_ptr<File> file = io->create_exclusive("original");
 			LinuxCompletionQueue queue(
-				LinuxCompletionPolicy::RequireNative,
+				CompletionPolicy::RequireNative,
 				{nullptr, corrupt ? nullptr : permanent_enter, corrupt ? permanent_wrong_token : nullptr});
 			MutationRequest request;
 			request.kind = PrimitiveKind::Sync;
@@ -151,7 +151,7 @@ void schedules(const std::filesystem::path &directory) {
 	auto owner = io->acquire_owner(true);
 	const std::string source(128, 's'), destination(128, 'd');
 	std::shared_ptr<File> file = io->create_exclusive(source);
-	LinuxCompletionQueue queue(LinuxCompletionPolicy::RequireNative, {nullptr, transient_enter});
+	LinuxCompletionQueue queue(CompletionPolicy::RequireNative, {nullptr, transient_enter});
 	std::string payload = "owned original";
 	MutationRequest request;
 	request.kind = PrimitiveKind::Write;
@@ -237,7 +237,7 @@ void schedules(const std::filesystem::path &directory) {
 	auto stats = queue.stats();
 	check(stats.native_completed == 8 && stats.fallback_submitted == 0 && stats.maximum_outstanding == 1,
 		  "real kernel must qualify all selected primitive classes");
-	LinuxCompletionQueue mismatched(LinuxCompletionPolicy::RequireNative, {nullptr, nullptr, wrong_token});
+	LinuxCompletionQueue mismatched(CompletionPolicy::RequireNative, {nullptr, nullptr, wrong_token});
 	request = {};
 	request.kind = PrimitiveKind::Sync;
 	request.file = file;
@@ -254,12 +254,12 @@ void schedules(const std::filesystem::path &directory) {
 	check(!wrong->result_.error, "only matching original completion settles");
 	bool require_failed = false;
 	try {
-		LinuxCompletionQueue unavailable_queue(LinuxCompletionPolicy::RequireNative, {unavailable});
+		LinuxCompletionQueue unavailable_queue(CompletionPolicy::RequireNative, {unavailable});
 	} catch (const std::system_error &) {
 		require_failed = true;
 	}
 	check(require_failed, "require native fails setup closed");
-	LinuxCompletionQueue automatic(LinuxCompletionPolicy::Automatic, {unavailable});
+	LinuxCompletionQueue automatic(CompletionPolicy::Automatic, {unavailable});
 	check(!automatic.native_available() && automatic.setup_error() == ENOSYS,
 		  "automatic fallback exposes setup error");
 	auto fallback = std::make_shared<Primitive>(io, request);
@@ -268,7 +268,7 @@ void schedules(const std::filesystem::path &directory) {
 	check(!fallback->result_.error && automatic.stats().native_submitted == 0 &&
 			  automatic.stats().fallback_completed == 1,
 		  "unavailable setup selects bounded fallback before publication");
-	LinuxCompletionQueue forced(LinuxCompletionPolicy::Fallback);
+	LinuxCompletionQueue forced(CompletionPolicy::Fallback);
 	check(!forced.native_available() && !forced.setup_error(),
 		  "explicit fallback differs from setup failure");
 }
