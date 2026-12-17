@@ -344,6 +344,14 @@ Files files(fl::filesystem& disk) {
 std::unique_ptr<j::Host> open_host(fl::filesystem& disk) {
 	return std::make_unique<j::Host>(std::make_shared<fl::io>(disk, "host"), log_identity, j::HostOptions{1, options});
 }
+// Ends a host, which outlives every Journal on it (journal.h): no Store, nor an append or
+// publication handle that keeps a Store's Journal alive, may still hold a group. A held one fails
+// the check and the host is leaked rather than destroyed under its holder.
+void end_host(std::unique_ptr<j::Host>& host, const std::string& at) {
+	const bool held = host->holding(7) || host->holding(9);
+	check(!held, at + ": no Store or handle holds a group when its host ends");
+	if (held) { static_cast<void>(host.release()); } else { host.reset(); }
+}
 void commit(j::Host& host) { auto& turns = host.driver(0); while (!turns.idle()) { turns.commit(); } }
 // The fields the table stores, compared by value.
 bool same(const std::optional<j::GroupEntry>& a, const std::optional<j::GroupEntry>& b) {
@@ -379,20 +387,23 @@ void reopen_judged(Refusal kind) {
 	disk.make_directory("host");
 	{
 		auto host = open_host(disk);
-		j::Store store(*host, 7, limits);
-		store.create(identity(7));
-		commit(*host);
-		while (!store.inventory_step(64).complete) {}
-		if (kind != Refusal::hard) {
-			auto append = store.begin_append(std::move(*store.reserve_append(j::AdmissionClass::Normal, 2)), "a1");
-			commit(*host); append->result();
-			auto id = store.reserve_replacement(1024, 1u << 20);
-			store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, "application"); store.finish_artifact(*id);
-			store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, encode(covered)); store.finish_artifact(*id);
-			auto publication = store.begin_publication(*id, store.frontier().sequence);
-			commit(*host); publication->result();
+		{
+			j::Store store(*host, 7, limits);
+			store.create(identity(7));
+			commit(*host);
+			while (!store.inventory_step(64).complete) {}
+			if (kind != Refusal::hard) {
+				auto append = store.begin_append(std::move(*store.reserve_append(j::AdmissionClass::Normal, 2)), "a1");
+				commit(*host); append->result();
+				auto id = store.reserve_replacement(1024, 1u << 20);
+				store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, "application"); store.finish_artifact(*id);
+				store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, encode(covered)); store.finish_artifact(*id);
+				auto publication = store.begin_publication(*id, store.frontier().sequence);
+				commit(*host); publication->result();
+			}
+			store.close(kind == Refusal::hard ? "hard" : "");
 		}
-		store.close(kind == Refusal::hard ? "hard" : "");
+		end_host(host, name + ": the setup's host");
 	}
 	fl::filesystem control = disk.snapshot();  // the same host where no recovery was refused
 	auto host = open_host(disk);
@@ -419,12 +430,12 @@ void reopen_judged(Refusal kind) {
 	create_other(*twin);
 	check(host->status(7) == j::GroupStatus::closed && same(host->entry(7), entry), name + ": another group's table commit leaves the entry closed");
 	check(files(disk) == files(control), name + ": another group's table commit writes what it writes with no refusal before it");
-	host.reset(); twin.reset();
+	end_host(host, name + ": the refused host"); end_host(twin, name + ": the twin");
 	check(files(disk) == files(control), name + ": the host's end leaves the files as with no refusal");
 	host = open_host(disk); twin = open_host(control);
 	check(host->status(7) == j::GroupStatus::closed && same(host->entry(7), entry), name + ": after a host restart the table holds the entry closed");
 	check(files(disk) == files(control), name + ": a host restart reads the files as with no refusal");
-	twin.reset();
+	end_host(twin, name + ": the restarted twin");
 	// The caller's next recovery accepts: one reopen, the checkpoint's state, and it carries on.
 	std::unique_ptr<j::Store> store;
 	j::Frontier frontier;
@@ -433,14 +444,18 @@ void reopen_judged(Refusal kind) {
 	check(state == covered && frontier.closed == (kind == Refusal::hard ? "hard" : "") && frontier.identity == identity(7), name + ": the accepted recovery restores the checkpoint's state");
 	check(host->status(7) == j::GroupStatus::stored && reopened && reopened->state == j::GroupState::open && reopened->incarnation == entry->incarnation &&
 		reopened->base == entry->base && reopened->manifest == entry->manifest, name + ": the accepted recovery reopens the group's incarnation once");
-	auto append = store->begin_append(std::move(*store->reserve_append(j::AdmissionClass::Normal, 2)), "b1");
-	commit(*host); append->result();
-	store.reset(); host.reset();
+	{
+		auto append = store->begin_append(std::move(*store->reserve_append(j::AdmissionClass::Normal, 2)), "b1");
+		commit(*host); append->result();
+	}
+	store.reset();
+	end_host(host, name + ": the reopening host");
 	host = open_host(disk);
 	state = recover_group(*host, store, frontier);
 	auto expected = covered; expected.push_back("b1");
 	check(state == expected, name + ": a restarted host recovers the reopened group's append");
 	store.reset();
+	end_host(host, name + ": the last host");
 }
 }  // namespace
 
