@@ -319,13 +319,14 @@ private:
 			if (spare.capacity() > 2 * keep) { std::vector<typename Map::node_type> fit; fit.reserve(spare.size()); for (auto& node : spare) { fit.push_back(std::move(node)); } spare.swap(fit); }
 		}
 	};
-	// The pools (the stage vector and the spare map nodes) follow the live groups: once they halve
+	// The pools (the stage vector, its byte buffer and the spare map nodes) follow the live groups: once they halve
 	// from their peak, each pool keeps the same share of what it held. Steady turns never trim.
 	void trim() {
 		const std::size_t groups = sequences_.size();
 		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }
 		auto share = [&](std::size_t held) { return held * groups / groups_; };
 		if (const auto keep = share(spare_.notes.capacity()); keep < spare_.notes.capacity()) { std::vector<Note> fit; fit.reserve(keep); spare_.notes.swap(fit); }
+		if (const auto keep = share(spare_.bytes.capacity()); keep < spare_.bytes.capacity()) { std::string fit; fit.reserve(keep); spare_.bytes.swap(fit); }
 		next_nodes_.trim(share(next_nodes_.spare.size())); index_nodes_.trim(share(index_nodes_.spare.size()));
 		groups_ = groups;
 	}

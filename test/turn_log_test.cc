@@ -695,8 +695,8 @@ void pools_shrink_as_groups_leave() {
 		for (std::uint64_t g = 1; g <= peak; ++g) { log.forget(g); }
 		const auto left = live_bytes.load() - base;
 		std::cout << "pools_shrink_as_groups_leave: peak " << peak << ", held at peak " << peaked - base << " bytes, after the groups left " << left << " bytes\n";
-		// The turn buffer (payload-sized, one per log) is the last turn's bytes; the pools are bounded.
-		check(left <= static_cast<long long>(log.stats().bytes_written / log.stats().turns * 2) + 4096, "the pools are within a bound of the live need after " + std::to_string(peak) + " groups left");
+		// No group is live, so every pool, the byte buffer included, is released: what stays is the log's own state.
+		check(left <= 4096, "the pools are within a bound of the live need after " + std::to_string(peak) + " groups left");
 	}
 }
 
