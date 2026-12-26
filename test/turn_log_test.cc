@@ -679,7 +679,7 @@ void forget_before_any_turn() {
 	Directory directory("forget-first"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
 	j::TurnRecovery recovered; j::TurnLog log(io, identity, recovered, j::TurnLogOptions{256 * 512, 512, 1});
 	log.forget(1); log.forget(2);
-	check(!log.holds(1), "forgetting a group of an empty log is harmless");
+	check(log.sequence(1) == 0, "forgetting a group of an empty log is harmless");
 }
 
 // After a peak of groups leaves, the host-wide pools hold what the live groups need, not the peak.
