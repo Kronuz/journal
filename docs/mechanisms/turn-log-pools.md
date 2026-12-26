@@ -26,4 +26,10 @@ payload), the spare map nodes and the forward-copy vector. Not trimmed: `Host::c
 each slot's `orphans_` vector once its orphans are removed, so a slot holds no capacity between
 commits.
 
+An evicted group's own state is not a pool. `evict` keeps the positions of the group's live records
+(`evicted_`, `turn_log.h:104-116`, `Evicted` at `:336`), so retention keeps and forwards them and
+`live()` restores the group (`:145-150`). Each costs one 72 B map node plus 32 B per live record (a
+group with 3 live records: 168 B) until `forget` frees it (`:94-96`), which `Host::park` does once
+the table holds the group (`close_into_table`, `host.h:503`). `trim` leaves it: it is a live need.
+
 Test: `turn_log_test steady_turns_allocate_nothing`, `pools_shrink_as_groups_leave`, `evict_trims_pools`, `leaves_during_a_turn`.
