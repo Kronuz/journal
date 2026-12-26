@@ -84,6 +84,7 @@ public:
 	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { return wrap(io_->open_reclaim_candidate(name)); }
 	void sync_directory() override { ++counts.directory; if (!skip_) { io_->sync_directory(); } }
 	void flush_device() override { io_->flush_device(); }
+	bool syncs_need_device_flush() const noexcept override { return io_->syncs_need_device_flush(); }
 	void sync_files(std::span<j::File* const> files) override {
 		for (auto* file : files) { ++counts.seam; if (!skip_) { static_cast<CountedFile&>(*file).inner->sync(); } }
 	}

@@ -200,8 +200,13 @@ MUTANTS = {
         "journal_host_test", ["staged_park"]),
     # A3 case 5: a delete leaves the staged close, so commit_closes closes a deleted group.
     "delete-keeps-staged": ("include/journal/host.h",
-        "\t\tcloses_[loop(group)].erase(group);  // the delete supersedes a staged close\n", "",
+        "\t\tcloses_[loop(group)].erase(group);  // the delete supersedes a staged close; a failed flush keeps it\n", "",
         "journal_host_test", ["staged_delete"]),
+    # journal-delete-flush-by-mode A2: the delete drops its plain-mode flush, so a late close's
+    # commit, still in the drive's cache, can tear under the delete's rename.
+    "delete-no-plain-flush": ("include/journal/host.h",
+        "\t\tif (io_->syncs_need_device_flush()) { io_->flush_device(); }\n", "",
+        "journal_host_delete_test", ["crash_plain"]),
     # A3: commit_closes forgets a record a sealer made durable in the window.
     "commit-ignores-moved-log": ("include/journal/host.h",
         " || turns.sequence(group) > record.sequence) { continue; }", ") { continue; }",

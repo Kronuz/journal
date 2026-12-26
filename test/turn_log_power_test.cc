@@ -211,6 +211,7 @@ public:
 	std::unique_ptr<j::File> open_reclaim_candidate(std::string_view name) override { return io_.open_reclaim_candidate(name); }
 	void sync_directory() override { io_.sync_directory(); }
 	void flush_device() override { io_.flush_device(); }
+	bool syncs_need_device_flush() const noexcept override { return io_.syncs_need_device_flush(); }
 	void sync_files(std::span<j::File* const> files) override { io_.sync_files(files); }
 	void sync_data_files(std::span<j::File* const> files) override { io_.sync_data_files(files); if (ordered_turns) { io_.order_files_and_directory({}); } }
 	void sync_files_and_directory(std::span<j::File* const> files) override { io_.sync_files_and_directory(files); }

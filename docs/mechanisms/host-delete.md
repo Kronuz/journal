@@ -1,4 +1,4 @@
-> Status: CURRENT (2026-12-07) how a Host deletes a closed or released group so its id starts
+> Status: CURRENT (2026-12-26) how a Host deletes a closed or released group so its id starts
 > empty again, `Host::delete_group` in `include/journal/host.h` and `Journal::create_shared` in
 > `include/journal/journal.h`.
 > Consumers: consensus (a replica removed from membership is released by `Driver::leave`, which
@@ -53,7 +53,8 @@ may be durable past `sequence`, and only the next open reads which are. The dele
 (`TurnDriver::retired` is `F + 1`, the open record a writer may hold).
 
 What an open finds after a power cut at each disk step of the delete, in either flush mode (the
-delete flushes the device first and orders its commits; "Ordering" below):
+delete flushes the device first where a sync may stay in the drive's cache, and orders its
+commits; "Ordering" below):
 
 | Cut | The shard holds | The open finds |
 |---|---|---|
@@ -96,8 +97,9 @@ On the group's loop, synchronously:
    in doubt; `std::system_error` with `EIO` while it is in doubt or its loop's driver has failed;
    `std::system_error` with `EWOULDBLOCK` (the code `hold()` gives a busy group) while a hold of
    it is live or records of it are staged or in flight. Nothing is written.
-2. Flush the device (a failure throws `EIO` and changes nothing: a staged close stays staged),
-   withdraw the group's staged close, then commit the entry `deleted` with the floor `F` (`update`,
+2. Where a sync may stay in the drive's cache (`IO::syncs_need_device_flush()`, true on macOS
+   plain), flush the device (a failure throws `EIO` and changes nothing: a staged close stays
+   staged); withdraw the group's staged close, then commit the entry `deleted` with the floor `F` (`update`,
    ordered, as every table commit is): the shard is written to `.pending`, synced as an ordering point, renamed,
    and the directory synced as another. This is the delete's point of no return. The loop's log
    then forgets the group.
@@ -110,7 +112,7 @@ released one's records in the log, the artifacts, the floor. After it, the group
 syncs the directory, and commits their marks. The artifacts never go before the record: a cut
 between them would leave a group whose checkpoint names missing files.
 
-A failure in step 2 leaves the group in doubt, as a failed close does: the rename may have
+A failure in step 2's commit leaves the group in doubt, as a failed close does: the rename may have
 reached the namespace, so the shard file may say `deleted` while memory holds the group as it
 was. `update` restores the entry and the delete marks it in doubt; the log has not forgotten it.
 Nothing holds or deletes it until the host reopens (`hold()` and `delete_group` fail with `EIO`),
@@ -123,14 +125,15 @@ create removes what is left.
 
 A plain sync on macOS only pushes bytes and names into the drive's cache
 ([sync-mode](sync-mode.md)), so without an ordering point a power cut may keep any of them and
-drop any other. Four orders matter to the delete. It holds the first with one device flush
-(`IO::flush_device`) before it writes anything, and the others by making each of its commits'
-syncs an ordering point (`IO::order_files_and_directory`), as every table commit's are
-([record-order](record-order.md)):
+drop any other. Four orders matter to the delete. In plain mode it holds the first with one
+device flush (`IO::flush_device`) before it writes anything; where every sync reaches the medium
+(macOS full, Linux), the earlier commit's own syncs made it durable before the delete began, and
+the delete makes no flush. It holds the others by making each of its commits' syncs an ordering
+point (`IO::order_files_and_directory`), as every table commit's are ([record-order](record-order.md)):
 
 | Order | Broken, a cut keeps | Held by |
 |---|---|---|
-| an earlier unflushed commit of the slot (a close, unflushed as strata's re-found leaves it) before the delete's rename | that commit's rename over its torn bytes: the shard is damaged and every group of its slot reads `lost` | the flush, the delete's first mutation |
+| an earlier unflushed commit of the slot (a close, unflushed as strata's re-found leaves it) before the delete's rename | that commit's rename over its torn bytes: the shard is damaged and every group of its slot reads `lost` | in plain mode the flush, the delete's first mutation; elsewhere that commit's own syncs |
 | a shard's bytes before its rename | the delete's rename over torn bytes, with the same loss | the `.pending` files' sync is an ordering point, in steps 2 and 4 and in the open's commit finishing a recorded delete (`mark_lost`) |
 | step 2's rename before step 3's removals, and a split's children before the split node's removal | the old entry with its artifacts gone (a closed group recovers a checkpoint whose files are missing), or one child of a split without the other (its groups read `lost`) | the directory sync after the renames is an ordering point; step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
 | step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's ordering point, device-wide, orders the removals too |
@@ -143,10 +146,13 @@ T13): its artifact removals never reach the disk ahead of that rename, in either
 Each ordering point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on
 macOS full (where every sync already flushes), and `fsync` of the files and the directory on
 Linux and FreeBSD; an ordered commit syncs the directory once more than a plain one on every
-platform. The flush is `F_FULLFSYNC` on macOS in either mode and `syncfs` on Linux.
+platform. The flush is `F_FULLFSYNC`, made on macOS plain only: completion's
+`IO::syncs_need_device_flush()` answers false for macOS full (every sync is already `F_FULLFSYNC`)
+and for Linux (where `fsync` reaches the medium and the flush would be a whole-filesystem
+`syncfs`), and an IO that does not say answers true, so it keeps the flush.
 
-Every table commit is ordered ([record-order](record-order.md)); only the delete and the found
-flush the device. A flush makes everything the host wrote before it durable, the group's last
+Every table commit is ordered ([record-order](record-order.md)); only the delete (in plain mode)
+and the found flush the device. A flush makes everything the host wrote before it durable, the group's last
 checkpoint record in the log included. Xapiand's strata re-found closes the old group while its
 index's commit at that checkpoint waits, unflushed, for the marker's device flush; the delete
 runs after the marker's flush, so its flush never moves the journal ahead of the index. Since
@@ -207,8 +213,7 @@ of the whole filesystem ([sync-mode](sync-mode.md)).
   a group gone is created again with only its own records, and its slot mates stay intact. Three
   more kinds leave a table commit of the slot unflushed right before the delete, as strata's
   re-found does: the group's own close, its deferred close by `commit_closes`, and a slot mate's
-  close; they sweep from cut 1, after the flush made the close durable, and every cut keeps it
-  closed.
+  close; full mode makes no flush and sweeps them from cut 0, and every cut keeps the close.
 - `crash_finish`: for each of those kinds, from every cut that leaves a recorded delete with
   artifacts on disk, a power cut after every mutation of the open that finishes it leaves the
   group gone.
@@ -216,8 +221,8 @@ of the whole filesystem ([sync-mode](sync-mode.md)).
   first, with ten crash draws per cut (eight seeds, the crash that keeps nothing unflushed, the
   one that keeps everything written). Every cut is whole or gone by value; each kind's 21 cuts
   give 148 whole and 62 gone (138 and 62 from cut 1 for the kinds with a late close: cut 0 is the
-  close's own). Without the first flush the late closes read `lost`; without the ordering points
-  every kind does.
+  close's own). Without the first flush the late closes read `lost` (mutant
+  `delete-no-plain-flush`); without the ordering points every kind does.
 - `crash_split_plain`: closed slot mates bring the root shard near a leaf and twelve groups
   created just before the delete join its first commit, which splits the shard; every cut in
   plain mode, ten draws, leaves the group (closed with artifacts, 25 cuts: 198 whole, 52 gone;
@@ -231,9 +236,13 @@ of the whole filesystem ([sync-mode](sync-mode.md)).
   commit failing at its directory sync leaves a closed or released group in doubt (`hold()` and
   a second delete fail with `EIO`), and a clean restart finds it whole or gone, never lost. A
   released group on a failed driver is refused with `EIO`; the reopened host keeps it, deletes it,
-  and creates it again empty. A failed first flush throws `EIO` and changes nothing: a closed
-  group stays closed and a retry deletes it; a released group's deferred close stays staged, and
-  `commit_closes` closes it.
+  and creates it again empty. A failed first flush (plain mode) throws `EIO` and changes nothing:
+  a closed group stays closed and a retry deletes it; a released group's deferred close stays
+  staged, and `commit_closes` closes it.
+- `flush_by_mode`: on faultfs's macOS full and plain, Linux and other models, the host's IO and a
+  group's view answer `syncs_need_device_flush()` as the model does, the delete flushes the device
+  once on macOS plain and never elsewhere, and where it makes no flush the returned delete
+  survives a power cut that keeps only what persisted.
 - `loop_thread`: two loops' threads each create, write, close or release, and at once delete
   their group, three times, with no handoff and the range table's owner check on; a delete from
   a thread that does not own the loop aborts on that check.

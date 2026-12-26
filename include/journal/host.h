@@ -80,6 +80,7 @@ public:
 	std::unique_ptr<File> open_reclaim_candidate(std::string_view name) override { return io_->open_reclaim_candidate(path(name)); }
 	void sync_directory() override { io_->sync_directory(); }
 	void flush_device() override { io_->flush_device(); }
+	bool syncs_need_device_flush() const noexcept override { return io_->syncs_need_device_flush(); }
 	void sync_files(std::span<File* const> files) override { io_->sync_files(files); }
 	void sync_data_files(std::span<File* const> files) override { io_->sync_data_files(files); }
 	void sync_files_and_directory(std::span<File* const> files) override { io_->sync_files_and_directory(files); }
@@ -347,8 +348,8 @@ public:
 	// Deletes a closed or released group (open, no Store holding it) so its next create_group
 	// starts it empty: the entry commits deleted with a floor past its records in the log, the log
 	// forgets it, then its artifacts go. A power cut keeps all of it or none, in every flush mode:
-	// it first flushes the device, and its commits are ordered as every commit is; an open finishes
-	// a recorded delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
+	// it first flushes the device where a sync may stay in the drive's cache, and its commits are
+	// ordered as every commit is; an open finishes a recorded delete. Refusals and crash steps: docs/mechanisms/host-delete.md. On the group's loop.
 	void delete_group(std::uint64_t group) {
 		const auto found = entry(group);
 		auto& turns = driver_of(group);
@@ -362,8 +363,9 @@ public:
 		auto deleted = shard.at(group);
 		deleted.base = std::max({deleted.base, deleted.bound, turns.sequence(group)});  // past its last record in the log
 		deleted.state = GroupState::deleted; deleted.manifest = {}; deleted.bound = 0;
-		// First, so no cut of the delete keeps an earlier unflushed commit of its slot torn.
-		io_->flush_device();
+		// First, so no cut of the delete keeps an earlier unflushed commit of its slot torn; where
+		// every sync reaches the medium, that commit's own syncs made it durable.
+		if (io_->syncs_need_device_flush()) { io_->flush_device(); }
 		closes_[loop(group)].erase(group);  // the delete supersedes a staged close; a failed flush keeps it
 		// The rename may be in the namespace: nothing holds the group until the host reopens.
 		try { update(group, [&](GroupEntry& entry) { entry = deleted; }); }

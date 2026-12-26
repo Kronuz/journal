@@ -352,7 +352,8 @@ bool verify(fl::filesystem& disk, const Base& base, const std::string& at) {
 	{
 		Node node(disk);
 		const auto status = node.status(base.a);
-		// A late close is durable from the delete's first mutation (its flush): no cut loses it.
+		// A late close is durable before the delete's first write (its own syncs in full mode, the
+		// delete's flush in plain mode): no cut loses it.
 		if (status == (base.released ? j::GroupStatus::stored : j::GroupStatus::closed)) {
 			check(node.files(base.a) == base.artifacts, "a whole group keeps every artifact: " + at);
 			State state;
@@ -424,8 +425,9 @@ std::string mode_of(bool plain) { return plain ? "plain, " : "full, "; }
 // group a, closed or released, is whole or gone, never part or lost, and b and c keep every
 // record. Both outcomes occur for each kind. In plain mode the syncs only reach the drive's
 // cache, so only the delete's first flush and its ordering points keep a shard's rename behind
-// its bytes. A late close's cut before the delete's first mutation is the close's own: plain mode
-// promises no unordered commit (docs/mechanisms/host-delete.md, "Ordering").
+// its bytes. In plain mode a late close's cut before the delete's first mutation (its flush) is
+// the close's own: plain mode promises no unflushed commit. In full mode the delete makes no
+// flush, so every cut from 0 keeps the late close (docs/mechanisms/host-delete.md, "Ordering").
 void crash_in(bool plain) {
 	for (const auto& kind : kinds) {
 		Base setup; populate(setup, kind.released, plain, kind.late);
@@ -434,7 +436,7 @@ void crash_in(bool plain) {
 		check(total > 0, "the delete writes: " + name);
 		std::size_t whole = 0, gone = 0;
 		std::string failing;
-		for (std::uint64_t cut = kind.late == Late::none ? 0 : 1; cut <= total; ++cut) {
+		for (std::uint64_t cut = kind.late == Late::none || !plain ? 0 : 1; cut <= total; ++cut) {
 			const auto before = failures.load();
 			for (std::size_t draw = 0; draw < draws(plain); ++draw) {
 				auto disk = setup.disk.snapshot();
@@ -688,6 +690,7 @@ void failed_turn() {
 // closes it, and a reopen recovers it closed with its checkpoint.
 void failed_flush(bool released) {
 	fl::filesystem disk;
+	disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);  // the one mode whose delete flushes
 	const std::uint64_t a = 1;
 	const std::string at = released ? " (released, close deferred)" : " (closed)";
 	{
@@ -722,6 +725,37 @@ void failed_flush(bool released) {
 		check(status == j::GroupStatus::closed && got == State{"a-state", {}}, "a reopen recovers it closed with its checkpoint: status " + std::to_string(static_cast<int>(status)) + ", " + show(got) + at);
 	} else {
 		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "a reopen reads it deleted" + at);
+	}
+}
+
+// A1. The delete flushes the device exactly when a sync may stay in the drive's cache, faultlab's
+// macOS plain, and never where every sync reaches the medium (macOS full, Linux in either mode,
+// elsewhere); the host's IO and a group's view answer as the disk's model does. Where it makes no
+// flush, the returned delete survives a power cut that keeps only what persisted.
+void flush_by_mode() {
+	const std::pair<fl::flush_mode, fl::sync_platform> modes[] = {{fl::flush_mode::full, fl::sync_platform::macos}, {fl::flush_mode::plain, fl::sync_platform::macos},
+		{fl::flush_mode::full, fl::sync_platform::linux_kernel}, {fl::flush_mode::plain, fl::sync_platform::linux_kernel}, {fl::flush_mode::full, fl::sync_platform::other},
+		{fl::flush_mode::plain, fl::sync_platform::other}};
+	for (const auto& [mode, platform] : modes) {
+		const bool flushes = mode == fl::flush_mode::plain && platform == fl::sync_platform::macos;
+		const auto at = std::string(" (") + (mode == fl::flush_mode::plain ? "plain" : "full") + ", platform " + std::to_string(static_cast<int>(platform)) + ")";
+		fl::filesystem disk;
+		disk.set_flush_mode(mode, platform);
+		const std::uint64_t a = 1;
+		{
+			Node node(disk);
+			node[a].checkpoint("a-state"); node[a].close();
+			check(host_io(disk)->syncs_need_device_flush() == flushes, "the disk's IO answers whether a sync stays in the drive's cache" + at);
+			check(node.host->group_io(a)->syncs_need_device_flush() == flushes, "a group's view answers as the host's IO" + at);
+			const auto before = disk.operations(fl::op::flush_device);
+			node.host->delete_group(a);
+			check(disk.operations(fl::op::flush_device) - before == (flushes ? 1u : 0u), "the delete flushes once where a sync stays cached, else never" + at);
+			check(node.status(a) == j::GroupStatus::none && node.files(a).empty(), "the delete deletes" + at);
+		}
+		if (flushes) { continue; }  // plain macOS promises a power loss nothing after the flush
+		disk.crash(0, {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old});
+		Node node(disk);
+		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "the returned delete survives a power cut" + at);
 	}
 }
 
@@ -826,7 +860,7 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases{
 		{"reopen_empty", reopen_empty}, {"stays_deleted", [] { stays_deleted(false); stays_deleted(true); }}, {"crash", crash}, {"crash_finish", crash_finish},
-		{"crash_plain", crash_plain}, {"crash_finish_plain", crash_finish_plain}, {"crash_split_plain", crash_split_plain}, {"refused", refused}, {"loop_thread", loop_thread}};
+		{"crash_plain", crash_plain}, {"crash_finish_plain", crash_finish_plain}, {"crash_split_plain", crash_split_plain}, {"refused", refused}, {"flush_by_mode", flush_by_mode}, {"loop_thread", loop_thread}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

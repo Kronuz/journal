@@ -26,7 +26,8 @@
 //            checkpoint's publication make the calls the mode names, and nothing weaker
 //   refusal  full mode: the call the mode names failing fails the turn, with no weaker call after
 //   table    completion's calls per sync site and mode, as recorded, against faultlab's
-//            call_for/persists, and the two tables on every platform
+//            call_for/persists, and the two tables on every platform, with whether a sync
+//            needs the device flush
 #include "completion/native_completion.h"
 #include "faultlab/faultfs.h"
 #include "journal/host.h"
@@ -327,6 +328,7 @@ void table() {
 		const auto directory = fresh(std::string("sync-mode-table-") + mode_name(mode));
 		{
 			auto io = open_io(directory, mode);
+			check(io->syncs_need_device_flush() == j::syncs_need_device_flush(mode), std::string("PosixIO answers whether a sync stays in the drive's cache by its mode: ") + mode_name(mode));
 			auto owner = io->acquire_owner(true);
 			auto file = io->create_exclusive("file");
 			file->write_at(0, "bytes");
@@ -354,6 +356,15 @@ void table() {
 				check(completion == fl::call_for(model(site), model(mode), model(platform)),
 					std::string("completion's sync_call and faultlab's call_for agree: platform ") + std::to_string(static_cast<int>(platform)) + " " + mode_name(mode) + " site " + std::to_string(static_cast<int>(site)));
 			}
+			// A sync stays in the drive's cache where the model's file sync does not persist; faultfs
+			// answers through its IO as completion's PosixIO does.
+			const auto at = std::string(": platform ") + std::to_string(static_cast<int>(platform)) + " " + mode_name(mode);
+			const bool cached = j::syncs_need_device_flush(mode, platform);
+			check(cached == !fl::persists(fl::call_for(fl::sync_site::file, model(mode), model(platform)), model(platform)), "completion's syncs_need_device_flush is faultlab's model" + at);
+			check(cached == (platform == j::SyncPlatform::macos && mode == j::FlushMode::plain), "only macOS plain needs the device flush" + at);
+			fl::filesystem disk;
+			disk.set_flush_mode(model(mode), model(platform));
+			check(fl::io(disk).syncs_need_device_flush() == cached, "faultfs's IO answers as completion" + at);
 		}
 	}
 }

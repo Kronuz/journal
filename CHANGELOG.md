@@ -6,6 +6,16 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-26
+
+### Changed
+
+- `Host::delete_group` flushes the device first only where a sync may stay in the drive's cache,
+  as completion's `IO::syncs_need_device_flush()` answers (macOS plain): macOS full mode, whose
+  syncs are already `F_FULLFSYNC`, and Linux, where the flush was a whole-filesystem `syncfs`,
+  make none. Every crash case keeps the group whole or gone in both modes
+  ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md), "Ordering" and "Cost").
+
 ## 2026-12-16
 
 ### Fixed

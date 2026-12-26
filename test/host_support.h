@@ -98,6 +98,7 @@ public:
 		if (flush_fails) { flush_fails = false; throw std::system_error(EIO, std::generic_category(), "the device flush failed"); }
 		io_->flush_device();
 	}
+	bool syncs_need_device_flush() const noexcept override { return io_->syncs_need_device_flush(); }
 protected:
 	std::unique_ptr<j::OwnerLock> lock_owner(const j::OwnerLockOptions& options) override { lock_mode = options.mode; return io_->acquire_owner(options); }
 private:
