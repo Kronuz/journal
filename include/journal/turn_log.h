@@ -323,6 +323,7 @@ private:
 	// from their peak, each pool keeps the same share of what it held. Steady turns never trim.
 	void trim() {
 		const std::size_t groups = sequences_.size();
+		if (groups_ == 0 && groups == 0) { return; }
 		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }
 		auto share = [&](std::size_t held) { return held * groups / groups_; };
 		if (const auto keep = share(spare_.notes.capacity()); keep < spare_.notes.capacity()) { std::vector<Note> fit; fit.reserve(keep); spare_.notes.swap(fit); }
