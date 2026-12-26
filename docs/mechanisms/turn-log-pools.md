@@ -19,7 +19,9 @@ They follow the live groups, not a past peak:
    follows the largest turn's payload, not the group count: each halving trims it and the next large
    turn grows it again (a host cycling between k and 2k groups does this once per cycle, never on a
    steady turn). The forward-copy vector follows the largest slice the same way: it keeps its capacity
-   between forwarding runs, so a turn that starts one does not regrow it. Growth is the vectors' and maps' own.
+   between forwarding runs, so a turn that starts one does not regrow it. Nor does it open a file:
+   `begin_segment` keeps the filled segment's writer as its reader (`readers_`, one descriptor per
+   data segment until `reclaim` releases it), so the forwarded copies read through it. Growth is the vectors' and maps' own.
 4. A shrink is best-effort: one whose smaller buffer cannot be allocated keeps the old one until the next
    halving, and `trim` is `noexcept`, so `forget`, `evict` and `completed` never throw after taking effect.
 

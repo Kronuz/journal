@@ -814,8 +814,8 @@ void pools_keep_their_share() {
 }
 
 // Cold groups fall into the oldest segment and move forward 600 B per turn, so forwarding runs span
-// several turns at a stable group count. A turn that starts one allocates no more than main's 2 (the
-// forward copies keep their capacity between runs). The other such turns print their count, as main's.
+// several turns at a stable group count. Those that rotate nothing allocate nothing, the ones that
+// start a run included: the forward copies keep their capacity and read through the writer's descriptor.
 void forwarding_starts_reuse_copies() {
 #ifdef TURN_LOG_TEST_NO_HEAP_COUNT
 	std::cout << "forwarding_starts_reuse_copies: skipped, no heap count under TSan\n"; return;
@@ -848,7 +848,8 @@ void forwarding_starts_reuse_copies() {
 			const std::string name = "retain " + std::to_string(retain) + ", " + std::to_string(hot) + " hot";
 			std::cout << "forwarding_starts_reuse_copies: " << name << ": " << starts << " starts on turns that rotate nothing, " << at_starts << " allocations on them, " << elsewhere << " on the other such turns\n";
 			check(starts > 0, "the workload starts forwarding runs on turns that rotate nothing (" + name + ")");
-			check(at_starts <= 2 * static_cast<long long>(starts), "a turn that starts forwarding allocates no more than main's 2 (" + name + ")");
+			check(at_starts == 0, "a turn that starts forwarding allocates nothing (" + name + ")");
+			check(elsewhere == 0, "the other turns that rotate nothing allocate nothing (" + name + ")");
 		}
 	}
 }
