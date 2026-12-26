@@ -773,32 +773,43 @@ void evict_trims_pools() {
 	}
 }
 
-// A 4,096-group peak, then all but `survivors` forgotten: the pools keep at most twice what a log that
-// only ever had `survivors` groups holds (the doc's bound between halvings), plus 4 KiB.
+// A 4,096-group peak, then all but `survivors` leave by each path (forget, evict, forget while a turn
+// is in flight): the pools keep at most twice what a log that only ever had `survivors` groups holds
+// (the doc's bound between halvings), plus 4 KiB, plus each evicted group's own position (under 160 B).
 void pools_keep_their_share() {
 #ifdef TURN_LOG_TEST_NO_HEAP_COUNT
 	std::cout << "pools_keep_their_share: skipped, no heap count under TSan\n"; return;
 #endif
-	const auto retained = [](std::uint64_t peak, std::uint64_t survivors) {
+	enum Leave { forget, evict, in_flight };
+	const auto retained = [](std::uint64_t peak, std::uint64_t survivors, Leave leave) {
 		Directory directory("pools-share"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
 		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
 		j::TurnLog log(io, identity, recovered, options);
-		const auto turn = [&](std::uint64_t count, j::TurnRecordKind kind) {
-			std::vector<j::TurnRecord> batch;
-			for (std::uint64_t g = 1; g <= count; ++g) { batch.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
-			log.append(batch);
+		const auto batch = [&](std::uint64_t count, j::TurnRecordKind kind) {
+			std::vector<j::TurnRecord> records;
+			for (std::uint64_t g = 1; g <= count; ++g) { records.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+			return records;
 		};
-		turn(1, j::TurnRecordKind::Batch);
+		log.append(batch(1, j::TurnRecordKind::Batch));
 		const auto base = live_bytes.load();
-		for (auto kind : {j::TurnRecordKind::Batch, j::TurnRecordKind::Batch, j::TurnRecordKind::Checkpoint}) { turn(peak, kind); }
-		for (auto g = peak; g > survivors; --g) { log.forget(g); }
-		for (int t = 0; t < 5; ++t) { turn(survivors, j::TurnRecordKind::Checkpoint); }
+		for (auto kind : {j::TurnRecordKind::Batch, j::TurnRecordKind::Batch, j::TurnRecordKind::Checkpoint}) { log.append(batch(peak, kind)); }
+		const auto leaves = [&] { for (auto g = peak; g > survivors; --g) { if (leave == evict) { log.evict(g); } else { log.forget(g); } } };
+		if (leave == in_flight) {
+			const auto write = log.stage(batch(survivors, j::TurnRecordKind::Checkpoint));
+			leaves();
+			check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the host writes the staged bytes");
+			write.file->sync_data(); log.completed();
+		} else { leaves(); }
+		for (int t = 0; t < 5; ++t) { log.append(batch(survivors, j::TurnRecordKind::Checkpoint)); }
 		return live_bytes.load() - base;
 	};
-	for (std::uint64_t survivors : {std::uint64_t{1024}, std::uint64_t{64}, std::uint64_t{1}}) {
-		const auto shrunk = retained(4096, survivors), fresh = retained(survivors, survivors), bound = 2 * fresh + 4096;
-		std::cout << "pools_keep_their_share: 4096 -> " << survivors << " groups, retained " << shrunk << " bytes (never-peaked log " << fresh << ", bound " << bound << ")\n";
-		check(shrunk <= bound, "the pools keep at most twice the live share with " + std::to_string(survivors) + " of 4096 groups left");
+	for (auto [leave, name] : {std::pair{forget, "forget"}, std::pair{evict, "evict"}, std::pair{in_flight, "forget during a turn"}}) {
+		for (std::uint64_t survivors : {std::uint64_t{1024}, std::uint64_t{64}, std::uint64_t{1}}) {
+			const auto shrunk = retained(4096, survivors, leave), fresh = retained(survivors, survivors, forget);
+			const auto bound = 2 * fresh + 4096 + (leave == evict ? 160 * static_cast<long long>(4096 - survivors) : 0);
+			std::cout << "pools_keep_their_share: " << name << ", 4096 -> " << survivors << " groups, retained " << shrunk << " bytes (never-peaked log " << fresh << ", bound " << bound << ")\n";
+			check(shrunk <= bound, std::string(name) + ": the pools keep at most twice the live share with " + std::to_string(survivors) + " of 4096 groups left");
+		}
 	}
 }
 
