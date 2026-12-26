@@ -464,6 +464,8 @@ private:
 	}
 	void begin_segment() {
 		if (spares_.empty()) { spares_.push_back(preallocate()); ++stats_.prepared_inline; }
+		// The segment just filled is read through the descriptor that wrote it: forwarding opens nothing.
+		if (file_) { readers_.try_emplace(segment_, std::move(file_)); }
 		file_ = spares_.pop_front();
 		segment_ = next_segment_ - 1 - spares_.size(); offset_ = 0; partial_.clear();
 		data_segments_.insert(segment_);
