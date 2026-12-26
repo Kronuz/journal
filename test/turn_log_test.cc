@@ -674,6 +674,14 @@ void steady_turns_allocate_nothing() {
 	}
 }
 
+// A group forgotten before any turn counted one leaves no pool to size: trim must not divide by zero.
+void forget_before_any_turn() {
+	Directory directory("forget-first"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+	j::TurnRecovery recovered; j::TurnLog log(io, identity, recovered, j::TurnLogOptions{256 * 512, 512, 1});
+	log.forget(1); log.forget(2);
+	check(!log.holds(1), "forgetting a group of an empty log is harmless");
+}
+
 // After a peak of groups leaves, the host-wide pools hold what the live groups need, not the peak.
 void pools_shrink_as_groups_leave() {
 #ifdef TURN_LOG_TEST_NO_HEAP_COUNT
@@ -803,7 +811,7 @@ int main(int argc, char** argv) {
 		{"newest_turn_damage", newest_turn_damage}, {"sector_verdicts", sector_verdicts}, {"stale_alias", stale_alias},
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
 		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
-		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}};
+		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn}};
 	bool ran = false;
 	if (only == "cost") { cost(); ran = true; }
 	for (const auto& [name, run] : cases) {
