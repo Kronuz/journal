@@ -48,9 +48,11 @@
 #if defined(__SANITIZE_THREAD__)
 #define TURN_LOG_TEST_NO_HEAP_COUNT 1
 #endif
-namespace { std::atomic<long long> live_bytes{0}, allocations{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
+// fault_at = k makes the k-th allocation from then on throw bad_alloc (0: none).
+namespace { std::atomic<long long> live_bytes{0}, allocations{0}, fault_at{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
 #ifndef TURN_LOG_TEST_NO_HEAP_COUNT
 void* operator new(std::size_t size) {
+	if (fault_at.load() && --fault_at == 0) { throw std::bad_alloc(); }
 	auto* block = static_cast<unsigned char*>(std::malloc(size + header));
 	if (!block) { throw std::bad_alloc(); }
 	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size); ++allocations;
@@ -771,6 +773,126 @@ void evict_trims_pools() {
 	}
 }
 
+// A 4,096-group peak, then all but `survivors` forgotten: the pools keep at most twice what a log that
+// only ever had `survivors` groups holds (the doc's bound between halvings), plus 4 KiB.
+void pools_keep_their_share() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "pools_keep_their_share: skipped, no heap count under TSan\n"; return;
+#endif
+	const auto retained = [](std::uint64_t peak, std::uint64_t survivors) {
+		Directory directory("pools-share"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+		j::TurnLog log(io, identity, recovered, options);
+		const auto turn = [&](std::uint64_t count, j::TurnRecordKind kind) {
+			std::vector<j::TurnRecord> batch;
+			for (std::uint64_t g = 1; g <= count; ++g) { batch.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+			log.append(batch);
+		};
+		turn(1, j::TurnRecordKind::Batch);
+		const auto base = live_bytes.load();
+		for (auto kind : {j::TurnRecordKind::Batch, j::TurnRecordKind::Batch, j::TurnRecordKind::Checkpoint}) { turn(peak, kind); }
+		for (auto g = peak; g > survivors; --g) { log.forget(g); }
+		for (int t = 0; t < 5; ++t) { turn(survivors, j::TurnRecordKind::Checkpoint); }
+		return live_bytes.load() - base;
+	};
+	for (std::uint64_t survivors : {std::uint64_t{1024}, std::uint64_t{64}, std::uint64_t{1}}) {
+		const auto shrunk = retained(4096, survivors), fresh = retained(survivors, survivors), bound = 2 * fresh + 4096;
+		std::cout << "pools_keep_their_share: 4096 -> " << survivors << " groups, retained " << shrunk << " bytes (never-peaked log " << fresh << ", bound " << bound << ")\n";
+		check(shrunk <= bound, "the pools keep at most twice the live share with " + std::to_string(survivors) + " of 4096 groups left");
+	}
+}
+
+// Cold groups fall into the oldest segment and move forward 600 B per turn, so forwarding runs span
+// several turns at a stable group count. A turn that starts one allocates no more than main's 2 (the
+// forward copies keep their capacity between runs); every other such turn allocates nothing.
+void forwarding_starts_reuse_copies() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "forwarding_starts_reuse_copies: skipped, no heap count under TSan\n"; return;
+#endif
+	for (std::size_t retain : {std::size_t{1}, std::size_t{2}}) {
+		for (std::uint64_t hot : {std::uint64_t{8}, std::uint64_t{64}}) {
+			Directory directory("forwarding-starts"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+			j::TurnRecovery recovered; j::TurnLogOptions options{64 * 512, 512, 1}; options.retain_segments = retain; options.forward_bytes = 600;
+			j::TurnLog log(io, identity, recovered, options);
+			long long at_starts = 0, elsewhere = 0; std::uint64_t starts = 0; bool was = false;
+			for (unsigned round = 0; round < 600; ++round) {
+				std::vector<j::TurnRecord> batch;
+				if (round == 0) { for (std::uint64_t c = 1001; c <= 1016; ++c) { batch.push_back(record(c, 1, 100, j::TurnRecordKind::Checkpoint)); } }
+				for (std::uint64_t g = 1; g <= hot; ++g) {
+					if (round % 3 == 0 && g % 4 == 0) { continue; }
+					const auto sequence = log.sequence(g) + 1;
+					batch.push_back(record(g, sequence, 20, sequence % 4 == 0 ? j::TurnRecordKind::Checkpoint : j::TurnRecordKind::Batch));
+				}
+				const auto before = allocations.load(); const auto segment = log.segment();
+				const auto recycled = log.stats().segments_recycled, removed = log.stats().segments_removed, forwarded = log.stats().forwarded_records;
+				log.append(batch);
+				const auto spent = allocations.load() - before;
+				const bool now = log.stats().forwarded_records != forwarded;
+				const bool rotated = log.segment() != segment || log.stats().segments_recycled != recycled || log.stats().segments_removed != removed;
+				if (round >= 200 && !rotated) {
+					if (now && !was) { ++starts; at_starts += spent; } else { elsewhere += spent; }
+				}
+				was = now;
+			}
+			const std::string name = "retain " + std::to_string(retain) + ", " + std::to_string(hot) + " hot";
+			std::cout << "forwarding_starts_reuse_copies: " << name << ": " << starts << " starts on turns that rotate nothing, " << at_starts << " allocations on them, " << elsewhere << " on the other such turns\n";
+			check(starts > 0, "the workload starts forwarding runs on turns that rotate nothing (" + name + ")");
+			check(at_starts <= 2 * static_cast<long long>(starts), "a turn that starts forwarding allocates no more than main's 2 (" + name + ")");
+			check(elsewhere == 0, "the other turns that rotate nothing allocate nothing (" + name + ")");
+		}
+	}
+}
+
+// A bad_alloc inside the trim a leave triggers is absorbed: forget and completed take effect and
+// return, and the log goes on and reads back as without the fault.
+void trim_is_best_effort() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "trim_is_best_effort: skipped, no heap count under TSan\n"; return;
+#endif
+	constexpr std::uint64_t peak = 64;
+	for (const bool in_completed : {false, true}) {
+		// k = 0 runs without a fault and counts the trimming call's allocations.
+		long long counted = 0;
+		std::map<std::uint64_t, std::vector<j::TurnRecord>> expected;
+		for (long long k = 0; k <= counted; ++k) {
+			Directory directory("trim-fault"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+			j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+			bool threw = false;
+			{
+				j::TurnLog log(io, identity, recovered, options);
+				const auto batch = [&](std::uint64_t count, j::TurnRecordKind kind) {
+					std::vector<j::TurnRecord> records;
+					for (std::uint64_t g = 1; g <= count; ++g) { records.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+					return records;
+				};
+				for (auto kind : {j::TurnRecordKind::Batch, j::TurnRecordKind::Batch, j::TurnRecordKind::Checkpoint}) { log.append(batch(peak, kind)); }
+				const auto call = [&](auto&& f) {
+					const auto before = allocations.load(); fault_at = k;
+					try { f(); } catch (const std::bad_alloc&) { threw = true; }
+					fault_at = 0; if (k == 0) { counted = allocations.load() - before; }
+				};
+				if (!in_completed) {
+					for (auto g = peak; g > 33; --g) { log.forget(g); }
+					call([&] { log.forget(33); });
+				} else {
+					const auto write = log.stage(batch(1, j::TurnRecordKind::Checkpoint));
+					for (auto g = peak; g > 32; --g) { log.forget(g); }
+					check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the host writes the staged bytes");
+					write.file->sync_data();
+					call([&] { log.completed(); });
+				}
+				for (int t = 0; t < 3; ++t) { log.append(batch(32, j::TurnRecordKind::Checkpoint)); }
+			}
+			const std::string name = std::string(in_completed ? "completed" : "forget") + " with allocation " + std::to_string(k) + " failing";
+			check(!threw, name + " does not throw");
+			const auto groups = j::TurnLog::read(io, identity, options).groups;
+			if (k == 0) { expected = groups; } else { check(groups == expected, name + ": the log reads back as without the fault"); }
+		}
+		std::cout << "trim_is_best_effort: " << (in_completed ? "completed" : "forget") << ": " << counted << " allocations in the trimming call, each failed in turn\n";
+		check(counted > 0, std::string(in_completed ? "completed" : "forget") + " trims, so a fault reaches the trim");
+	}
+}
+
 // The two-step append a completion driver uses: one turn in flight; nothing visible until
 // its barrier returns; a failed write fails the log.
 void staged_turns() {
@@ -875,7 +997,8 @@ int main(int argc, char** argv) {
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
 		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
 		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn},
-		{"leaves_during_a_turn", leaves_during_a_turn}, {"evict_trims_pools", evict_trims_pools}};
+		{"leaves_during_a_turn", leaves_during_a_turn}, {"evict_trims_pools", evict_trims_pools}, {"pools_keep_their_share", pools_keep_their_share},
+		{"forwarding_starts_reuse_copies", forwarding_starts_reuse_copies}, {"trim_is_best_effort", trim_is_best_effort}};
 	if (only == "cases") {  // CMakeLists' list of cases (each a ctest of its own) is the table's names
 		std::set<std::string> listed(argv + 2, argv + argc), table;
 		for (const auto& entry : cases) { table.insert(entry.first); }

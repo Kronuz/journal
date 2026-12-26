@@ -111,7 +111,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	target_compile_definitions(journal_crc_fixture_test PRIVATE JOURNAL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/crc32c")
 	target_compile_definitions(journal_framing_test PRIVATE JOURNAL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/framing")
 	# One entry per case, so each has its own time (a full flush per turn on macOS: all of them in one run took 35 s alone and over 120 s in a busy suite).
-	set(turn_log_cases round_trip torn_tail torn_turn_in_earlier_epoch damage double_damage damaged_header_last_turn double_damage_copy earlier_turn_damage large_header_damage large_header_tear newest_turn_damage sector_verdicts stale_alias checkpoints_and_guards stale_bytes staged_turns midwrite_reads reclamation spare_ring_steady steady_turns_allocate_nothing pools_shrink_as_groups_leave forget_before_any_turn leaves_during_a_turn evict_trims_pools)
+	set(turn_log_cases round_trip torn_tail torn_turn_in_earlier_epoch damage double_damage damaged_header_last_turn double_damage_copy earlier_turn_damage large_header_damage large_header_tear newest_turn_damage sector_verdicts stale_alias checkpoints_and_guards stale_bytes staged_turns midwrite_reads reclamation spare_ring_steady steady_turns_allocate_nothing pools_shrink_as_groups_leave forget_before_any_turn leaves_during_a_turn evict_trims_pools pools_keep_their_share forwarding_starts_reuse_copies trim_is_best_effort)
 	foreach(c ${turn_log_cases})
 		add_test(NAME journal_turn_log_${c} COMMAND journal_turn_log_test ${c})
 		set_tests_properties(journal_turn_log_${c} PROPERTIES TIMEOUT 120)

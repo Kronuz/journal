@@ -18,8 +18,10 @@ They follow the live groups, not a past peak:
    map nodes) is at most twice its live share, and a steady turn allocates nothing. The byte buffer
    follows the largest turn's payload, not the group count: each halving trims it and the next large
    turn grows it again (a host cycling between k and 2k groups does this once per cycle, never on a
-   steady turn). Growth is the vectors' and maps' own.
-4. A turn that forwards nothing releases the forward-copy vector (`forward_slice`).
+   steady turn). The forward-copy vector follows the largest slice the same way: it keeps its capacity
+   between forwarding runs, so a turn that starts one does not regrow it. Growth is the vectors' and maps' own.
+4. A shrink is best-effort: one whose smaller buffer cannot be allocated keeps the old one until the next
+   halving, and `trim` is `noexcept`, so `forget`, `evict` and `completed` never throw after taking effect.
 
 The pools are the stage vector, its byte buffer (`Staged::bytes`, sized by the largest turn's
 payload), the spare map nodes and the forward-copy vector. Not trimmed: `Host::commit`'s `nodes_[slot]`, which holds the stored shards. `Host::commit` frees
@@ -32,4 +34,5 @@ An evicted group's own state is not a pool. `evict` keeps the positions of the g
 group with 3 live records: 168 B) until `forget` frees it (`:94-96`), which `Host::park` does once
 the table holds the group (`close_into_table`, `host.h:503`). `trim` leaves it: it is a live need.
 
-Test: `turn_log_test steady_turns_allocate_nothing`, `pools_shrink_as_groups_leave`, `evict_trims_pools`, `leaves_during_a_turn`.
+Test: `turn_log_test steady_turns_allocate_nothing`, `pools_shrink_as_groups_leave`, `evict_trims_pools`, `leaves_during_a_turn`,
+`pools_keep_their_share`, `forwarding_starts_reuse_copies`, `trim_is_best_effort`.

@@ -38,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -319,17 +320,21 @@ private:
 			if (spare.capacity() > 2 * keep) { std::vector<typename Map::node_type> fit; fit.reserve(spare.size()); for (auto& node : spare) { fit.push_back(std::move(node)); } spare.swap(fit); }
 		}
 	};
-	// The pools (the stage vector, its byte buffer and the spare map nodes) follow the live groups: once they halve
-	// from their peak, each pool keeps the same share of what it held. Steady turns never trim.
-	void trim() {
+	// The pools (the stage vector, its byte buffer, the forward copies and the spare map nodes) follow the live
+	// groups: once they halve from their peak, each pool keeps the same share of what it held. Steady turns never
+	// trim. A shrink is best-effort: one that cannot allocate keeps its buffer, so a leave never throws once done.
+	void trim() noexcept {
 		if (staged_) { return; }  // the pools ride in the staged turn: completed() trims what the leaves since owe
 		const std::size_t groups = sequences_.size();
 		if (groups_ == 0 && groups == 0) { return; }
 		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }
 		auto share = [&](std::size_t held) { return held * groups / groups_; };
-		if (const auto keep = share(spare_.notes.capacity()); keep < spare_.notes.capacity()) { std::vector<Note> fit; fit.reserve(keep); spare_.notes.swap(fit); }
-		if (const auto keep = share(spare_.bytes.capacity()); keep < spare_.bytes.capacity()) { std::string fit; fit.reserve(keep); spare_.bytes.swap(fit); }
-		next_nodes_.trim(share(next_nodes_.spare.size())); index_nodes_.trim(share(index_nodes_.spare.size()));
+		auto shrink = [&]<class Pool>(Pool& pool) { if (const auto keep = share(pool.capacity()); keep < pool.capacity()) { Pool fit; fit.reserve(keep); pool.swap(fit); } };
+		try { shrink(spare_.notes); } catch (const std::bad_alloc&) {}
+		try { shrink(spare_.bytes); } catch (const std::bad_alloc&) {}
+		try { shrink(copies_); } catch (const std::bad_alloc&) {}
+		try { next_nodes_.trim(share(next_nodes_.spare.size())); } catch (const std::bad_alloc&) {}
+		try { index_nodes_.trim(share(index_nodes_.spare.size())); } catch (const std::bad_alloc&) {}
 		groups_ = groups;
 	}
 	// An evicted group's live records, consecutive from `first`.
@@ -380,10 +385,9 @@ private:
 	// per turn (at most a quarter segment), keeping their group and sequence (condition 9).
 	void forward_slice() {
 		copies_.clear();
-		auto idle = [&] { std::vector<Copy>().swap(copies_); };  // nothing to forward: no slice stays held
-		if (data_segments_.size() <= options_.retain_segments) { return idle(); }
+		if (data_segments_.size() <= options_.retain_segments) { return; }
 		const auto oldest = *data_segments_.begin();
-		if (oldest == segment_ || !live_counts_.contains(oldest)) { return idle(); }
+		if (oldest == segment_ || !live_counts_.contains(oldest)) { return; }
 		std::size_t bytes = 0;
 		// Chooses one live record of the oldest segment; true once the slice is full.
 		auto forward = [&](std::uint64_t group, std::uint64_t sequence, const Live& live) {
