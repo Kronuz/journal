@@ -32,6 +32,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <random>
 #include <atomic>
 #include <cstdlib>
@@ -812,6 +813,13 @@ int main(int argc, char** argv) {
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
 		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
 		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn}};
+	if (only == "cases") {  // CMakeLists' list of cases (each a ctest of its own) is the table's names
+		std::set<std::string> listed(argv + 2, argv + argc), table;
+		for (const auto& entry : cases) { table.insert(entry.first); }
+		check(listed == table, "CMakeLists runs each case of the table, and no other");
+		std::cout << checks << " turn log checks, " << failures << " failures\n";
+		return failures ? 1 : 0;
+	}
 	bool ran = false;
 	if (only == "cost") { cost(); ran = true; }
 	for (const auto& [name, run] : cases) {

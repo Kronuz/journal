@@ -38,7 +38,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		if(t IN_LIST faultfs_tests)
 			target_link_libraries(journal_${t}_test PRIVATE faultlab::faultlab)
 		endif()
-		if(NOT t STREQUAL "placement" AND NOT t STREQUAL "turn_seal" AND NOT t STREQUAL "host" AND NOT t STREQUAL "host_delete" AND NOT t STREQUAL "store_found" AND NOT t STREQUAL "shared_store")
+		if(NOT t STREQUAL "turn_log" AND NOT t STREQUAL "placement" AND NOT t STREQUAL "turn_seal" AND NOT t STREQUAL "host" AND NOT t STREQUAL "host_delete" AND NOT t STREQUAL "store_found" AND NOT t STREQUAL "shared_store")
 			add_test(NAME journal_${t} COMMAND journal_${t}_test)
 			set_tests_properties(journal_${t} PROPERTIES TIMEOUT 30)
 			if(t STREQUAL "lost_bound")
@@ -110,7 +110,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	target_link_libraries(journal_turn_buffers_probe PRIVATE journal::journal faultlab::faultlab)
 	target_compile_definitions(journal_crc_fixture_test PRIVATE JOURNAL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/crc32c")
 	target_compile_definitions(journal_framing_test PRIVATE JOURNAL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/framing")
-	set_tests_properties(journal_turn_log PROPERTIES TIMEOUT 120)  # a full flush per turn on macOS
+	# One entry per case, so each has its own time (a full flush per turn on macOS: all of them in one run took 35 s alone and over 120 s in a busy suite).
+	set(turn_log_cases round_trip torn_tail torn_turn_in_earlier_epoch damage double_damage damaged_header_last_turn double_damage_copy earlier_turn_damage large_header_damage large_header_tear newest_turn_damage sector_verdicts stale_alias checkpoints_and_guards stale_bytes staged_turns midwrite_reads reclamation spare_ring_steady steady_turns_allocate_nothing pools_shrink_as_groups_leave forget_before_any_turn)
+	foreach(c ${turn_log_cases})
+		add_test(NAME journal_turn_log_${c} COMMAND journal_turn_log_test ${c})
+		set_tests_properties(journal_turn_log_${c} PROPERTIES TIMEOUT 120)
+	endforeach()
+	add_test(NAME journal_turn_log_cases COMMAND journal_turn_log_test cases ${turn_log_cases})
 	set_tests_properties(journal_framing PROPERTIES TIMEOUT 120)  # about 27 s under ASan and UBSan at -O0
 	set_tests_properties(journal_crc_fixture PROPERTIES TIMEOUT 120)  # 217 full flushes on macOS: 12-21 s on a busy host
 	set_tests_properties(journal_turn_log_power PROPERTIES TIMEOUT 600)
