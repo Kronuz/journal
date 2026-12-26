@@ -581,7 +581,7 @@ private:
 		io_->order_files_and_directory({});
 		io_->sync_directory();
 		if (founding) { io_->flush_device(); }
-		for (auto slot : slots) { orphans_[slot].clear(); }
+		for (auto slot : slots) { std::vector<std::uint64_t>().swap(orphans_[slot]); }  // a slot keeps no capacity once its orphans are gone
 		for (auto shard : split) {
 			auto& nodes = nodes_[shard.first];
 			if (auto at = std::lower_bound(nodes.begin(), nodes.end(), shard.second, host_detail::path_order); at != nodes.end() && *at == shard.second) {
@@ -613,7 +613,7 @@ private:
 			for (auto node : orphans_[slot]) { if (!stored({slot, node})) { io_->remove(host_detail::shard_name({slot, node})); removed = true; } }
 		}
 		if (removed) { io_->sync_directory(); }
-		for (auto slot : slots) { orphans_[slot].clear(); }
+		for (auto slot : slots) { std::vector<std::uint64_t>().swap(orphans_[slot]); }  // a slot keeps no capacity once its orphans are gone
 	}
 	void publish(std::uint64_t group, const GroupEntry& entry) {
 		if (ranges_.empty()) { return; }  // the open's commits: no view exists yet
