@@ -95,7 +95,7 @@ public:
 			for (const auto& live : found->second.live) { drop(live); }
 			evicted_.erase(found);
 		}
-		sequences_.erase(group);
+		sequences_.erase(group); trim();
 	}
 	// Evicts a group no writer holds: its live records stay live, so retention keeps and forwards
 	// them, but the log keeps only their positions, and no sequence or index entry. Nothing of
@@ -112,7 +112,7 @@ public:
 		}
 		if (evicted.first + evicted.live.size() - 1 != sequence(group)) { throw std::logic_error("a group's live records end before its sequence"); }
 		evicted_.emplace(group, std::move(evicted));
-		index_.erase(found); sequences_.erase(group);
+		index_.erase(found); sequences_.erase(group); trim();
 	}
 	bool evicted(std::uint64_t group) const { return evicted_.contains(group); }
 	// Refuses the id from now on, as recovery refuses a lost one: a group its host lost after
@@ -269,7 +269,7 @@ public:
 		// The next turn reuses this one's buffers and map nodes.
 		while (!turn.next.empty()) { next_nodes_.give(turn.next, turn.next.begin()); }
 		turn.notes.clear(); spare_ = std::move(turn);
-		reclaim();
+		reclaim(); trim();
 	}
 	// The staged turn's write or barrier failed: what it reached is unknown, so the log fails.
 	void failed() noexcept { staged_.reset(); failed_ = true; }
@@ -313,7 +313,22 @@ private:
 			return map.insert(hint, std::move(node));
 		}
 		void give(Map& map, typename Map::const_iterator at) { spare.push_back(map.extract(at)); }
+		// Frees the nodes past `keep` and the vector's slack.
+		void trim(std::size_t keep) {
+			if (spare.size() > keep) { spare.erase(spare.begin() + static_cast<std::ptrdiff_t>(keep), spare.end()); }
+			if (spare.capacity() > 2 * keep) { std::vector<typename Map::node_type> fit; fit.reserve(spare.size()); for (auto& node : spare) { fit.push_back(std::move(node)); } spare.swap(fit); }
+		}
 	};
+	// The pools (the stage vector and the spare map nodes) follow the live groups: once they halve
+	// from their peak, each pool keeps the same share of what it held. Steady turns never trim.
+	void trim() {
+		const std::size_t groups = sequences_.size();
+		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }
+		auto share = [&](std::size_t held) { return held * groups / groups_; };
+		if (const auto keep = share(spare_.notes.capacity()); keep < spare_.notes.capacity()) { std::vector<Note> fit; fit.reserve(keep); spare_.notes.swap(fit); }
+		next_nodes_.trim(share(next_nodes_.spare.size())); index_nodes_.trim(share(index_nodes_.spare.size()));
+		groups_ = groups;
+	}
 	// An evicted group's live records, consecutive from `first`.
 	struct Evicted { std::uint64_t first = 0; std::vector<Live> live; };
 	void drop(const Live& live) { if (!--live_counts_[live.segment]) { live_counts_.erase(live.segment); } }
@@ -362,9 +377,10 @@ private:
 	// per turn (at most a quarter segment), keeping their group and sequence (condition 9).
 	void forward_slice() {
 		copies_.clear();
-		if (data_segments_.size() <= options_.retain_segments) { return; }
+		auto idle = [&] { std::vector<Copy>().swap(copies_); };  // nothing to forward: no slice stays held
+		if (data_segments_.size() <= options_.retain_segments) { return idle(); }
 		const auto oldest = *data_segments_.begin();
-		if (oldest == segment_ || !live_counts_.contains(oldest)) { return; }
+		if (oldest == segment_ || !live_counts_.contains(oldest)) { return idle(); }
 		std::size_t bytes = 0;
 		// Chooses one live record of the oldest segment; true once the slice is full.
 		auto forward = [&](std::uint64_t group, std::uint64_t sequence, const Live& live) {
@@ -518,6 +534,7 @@ private:
 	Staged spare_;  // the last turn's buffers, emptied: the next stage() frames into their capacity
 	Nodes<std::map<std::uint64_t, std::uint64_t>> next_nodes_; Nodes<std::map<std::uint64_t, Live>> index_nodes_;
 	std::vector<Copy> copies_;  // forward copies
+	std::size_t groups_ = 0;  // the live groups the pools were last sized for
 	TurnLogStats stats_; bool failed_ = false;
 };
 

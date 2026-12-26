@@ -47,12 +47,12 @@
 #if defined(__SANITIZE_THREAD__)
 #define TURN_LOG_TEST_NO_HEAP_COUNT 1
 #endif
-namespace { std::atomic<long long> live_bytes{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
+namespace { std::atomic<long long> live_bytes{0}, allocations{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
 #ifndef TURN_LOG_TEST_NO_HEAP_COUNT
 void* operator new(std::size_t size) {
 	auto* block = static_cast<unsigned char*>(std::malloc(size + header));
 	if (!block) { throw std::bad_alloc(); }
-	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size);
+	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size); ++allocations;
 	return block + header;
 }
 void operator delete(void* p) noexcept {
@@ -646,6 +646,60 @@ void spare_ring_steady() {
 	}
 }
 
+// A turn at a stable group count allocates nothing: the stage vectors and the spare map nodes
+// are reused, with forwarding copies riding along and checkpoints churning the index.
+void steady_turns_allocate_nothing() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "steady_turns_allocate_nothing: skipped, no heap count under TSan\n"; return;
+#endif
+	for (std::size_t groups : {std::size_t{8}, std::size_t{64}}) {
+		Directory directory("steady-turns"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options = j::TurnLogOptions{256 * 512, 512, 1}; options.retain_segments = 2;
+		j::TurnLog log(io, identity, recovered, options);
+		long long counted = 0; std::uint64_t turns = 0;
+		for (unsigned round = 0; round < 400; ++round) {
+			std::vector<j::TurnRecord> batch;
+			for (std::uint64_t g = 1; g <= groups; ++g) {
+				if (round % 3 == 0 && g % 4 == 0) { continue; }
+				const auto sequence = log.sequence(g) + 1;
+				batch.push_back(record(g, sequence, 20, sequence % 4 == 0 ? j::TurnRecordKind::Checkpoint : j::TurnRecordKind::Batch));
+			}
+			const auto before = allocations.load(); const auto segment = log.segment(), recycled = log.stats().segments_recycled;
+			log.append(batch);
+			if (log.segment() != segment || log.stats().segments_recycled != recycled) { continue; }  // a rotation's own sets and maps
+			if (round >= 200) { counted += allocations.load() - before; ++turns; }
+		}
+		std::cout << "steady_turns_allocate_nothing: " << groups << " groups, " << turns << " turns, " << counted << " allocations\n";
+		check(turns > 0 && counted == 0, "a turn at a stable group count allocates nothing, with " + std::to_string(groups) + " groups");
+	}
+}
+
+// After a peak of groups leaves, the host-wide pools hold what the live groups need, not the peak.
+void pools_shrink_as_groups_leave() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "pools_shrink_as_groups_leave: skipped, no heap count under TSan\n"; return;
+#endif
+	for (std::size_t peak : {std::size_t{64}, std::size_t{4096}}) {
+		Directory directory("pools-shrink"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+		j::TurnLog log(io, identity, recovered, options);
+		const auto turn = [&](std::uint64_t first, std::uint64_t count, j::TurnRecordKind kind) {
+			std::vector<j::TurnRecord> batch;
+			for (std::uint64_t g = first; g < first + count; ++g) { batch.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+			log.append(batch);
+		};
+		turn(1, 1, j::TurnRecordKind::Batch);  // the log's own first-turn state
+		const auto base = live_bytes.load();
+		turn(1, peak, j::TurnRecordKind::Batch); turn(1, peak, j::TurnRecordKind::Batch); turn(1, peak, j::TurnRecordKind::Checkpoint);
+		const auto peaked = live_bytes.load();
+		for (std::uint64_t g = 1; g <= peak; ++g) { log.forget(g); }
+		const auto left = live_bytes.load() - base;
+		std::cout << "pools_shrink_as_groups_leave: peak " << peak << ", held at peak " << peaked - base << " bytes, after the groups left " << left << " bytes\n";
+		// The turn buffer (payload-sized, one per log) is the last turn's bytes; the pools are bounded.
+		check(left <= static_cast<long long>(log.stats().bytes_written / log.stats().turns * 2) + 4096, "the pools are within a bound of the live need after " + std::to_string(peak) + " groups left");
+	}
+}
+
 // The two-step append a completion driver uses: one turn in flight; nothing visible until
 // its barrier returns; a failed write fails the log.
 void staged_turns() {
@@ -748,7 +802,8 @@ int main(int argc, char** argv) {
 		{"earlier_turn_damage", earlier_turn_damage}, {"large_header_damage", large_header_damage}, {"large_header_tear", large_header_tear},
 		{"newest_turn_damage", newest_turn_damage}, {"sector_verdicts", sector_verdicts}, {"stale_alias", stale_alias},
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
-		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady}};
+		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
+		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}};
 	bool ran = false;
 	if (only == "cost") { cost(); ran = true; }
 	for (const auto& [name, run] : cases) {
