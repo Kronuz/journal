@@ -494,7 +494,14 @@ void park_count() {
 		turns.stage(TurnRecord{busy, 1, TurnRecordKind::Checkpoint, "busy"});
 		node.commit();
 		const auto scanned = turns.log().stats().forward_scanned, forwarding = turns.log().stats().turns, forwarded = turns.log().stats().forwarded_records;
-		for (std::uint64_t s = 2; s < 2 + 192; ++s) { turns.stage(TurnRecord{busy, s, TurnRecordKind::Checkpoint, std::string(128u << 10, 'b'), s - 1}); node.commit(); }
+		std::int64_t first_busy = 0;
+		for (std::uint64_t s = 2; s < 2 + 192; ++s) {
+			turns.stage(TurnRecord{busy, s, TurnRecordKind::Checkpoint, std::string(128u << 10, 'b'), s - 1}); node.commit();
+			if (s == 2) { first_busy = heap::bytes.load(); }
+		}
+		const auto after_busy = heap::bytes.load();  // where the slope was once sampled
+		std::cout << "park_count: host heap " << last << " B after parking, " << first_busy << " B after the first 128 KiB busy turn (+" << first_busy - last
+			<< "), " << after_busy << " B after the " << 192 << " busy turns (+" << after_busy - last << ", the turn buffer's size)\n";
 		// The forward scan walks the log's live records each turn: none of a parked group's.
 		const double per_turn = double(turns.log().stats().forward_scanned - scanned) / double(turns.log().stats().turns - forwarding);
 		std::cout << "park_count: the forward scan visits " << per_turn << " live records per turn over " << ids << " parked groups (" << turns.log().stats().forwarded_records - forwarded << " forwarded)\n";
