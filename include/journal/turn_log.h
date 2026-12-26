@@ -322,6 +322,7 @@ private:
 	// The pools (the stage vector, its byte buffer and the spare map nodes) follow the live groups: once they halve
 	// from their peak, each pool keeps the same share of what it held. Steady turns never trim.
 	void trim() {
+		if (staged_) { return; }  // the pools ride in the staged turn: completed() trims what the leaves since owe
 		const std::size_t groups = sequences_.size();
 		if (groups_ == 0 && groups == 0) { return; }
 		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }

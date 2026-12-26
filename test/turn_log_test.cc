@@ -709,6 +709,68 @@ void pools_shrink_as_groups_leave() {
 	}
 }
 
+// Groups that leave (forget or evict) while a turn is in flight trim their share once it completes, as
+// they do after it: the pools ride inside the staged turn, and a trim owed across stage and completed is not lost.
+void leaves_during_a_turn() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "leaves_during_a_turn: skipped, no heap count under TSan\n"; return;
+#endif
+	constexpr std::uint64_t peak = 4096;
+	for (const bool evict : {false, true}) {
+		long long retained[2] = {0, 0};
+		for (const bool during : {false, true}) {
+			Directory directory("leave-in-flight"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+			j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+			j::TurnLog log(io, identity, recovered, options);
+			const auto batch = [&](std::uint64_t count, j::TurnRecordKind kind) {
+				std::vector<j::TurnRecord> records;
+				for (std::uint64_t g = 1; g <= count; ++g) { records.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+				return records;
+			};
+			log.append(batch(1, j::TurnRecordKind::Batch));
+			const auto base = live_bytes.load();
+			for (auto kind : {j::TurnRecordKind::Batch, j::TurnRecordKind::Batch, j::TurnRecordKind::Checkpoint}) { log.append(batch(peak, kind)); }
+			const auto leave = [&] { for (std::uint64_t g = 2; g <= peak; ++g) { if (evict) { log.evict(g); } else { log.forget(g); } } };
+			if (during) {
+				const auto write = log.stage(batch(1, j::TurnRecordKind::Batch));
+				leave();
+				check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the host writes the staged bytes");
+				write.file->sync_data(); log.completed();
+			} else { log.append(batch(1, j::TurnRecordKind::Batch)); leave(); }
+			retained[during] = live_bytes.load() - base;
+		}
+		std::cout << "leaves_during_a_turn: " << (evict ? "evict" : "forget") << ", retained after the turn " << retained[0] << " bytes, during it " << retained[1] << " bytes\n";
+		check(retained[1] <= retained[0] + 4096, std::string(evict ? "evicts" : "forgets") + " during a turn trim the pools as after it");
+	}
+}
+
+// Evicting a peak of groups trims the pools as forgetting does; what stays is the evicted groups' own positions.
+void evict_trims_pools() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "evict_trims_pools: skipped, no heap count under TSan\n"; return;
+#endif
+	for (std::size_t peak : {std::size_t{64}, std::size_t{4096}}) {
+		Directory directory("evict-pools"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+		j::TurnLog log(io, identity, recovered, options);
+		const auto turn = [&](std::uint64_t count, j::TurnRecordKind kind) {
+			std::vector<j::TurnRecord> batch;
+			for (std::uint64_t g = 1; g <= count; ++g) { batch.push_back(record(g, log.sequence(g) + 1, 8, kind)); }
+			log.append(batch);
+		};
+		turn(1, j::TurnRecordKind::Batch);
+		const auto base = live_bytes.load();
+		turn(peak, j::TurnRecordKind::Batch); turn(peak, j::TurnRecordKind::Batch); turn(peak, j::TurnRecordKind::Checkpoint);
+		const auto peaked = live_bytes.load();
+		for (std::uint64_t g = 1; g <= peak; ++g) { log.evict(g); }
+		const auto left = live_bytes.load() - base;
+		// Each evicted group keeps one live position: a map node and a one-entry vector (under 160 bytes).
+		const auto bound = static_cast<long long>(peak) * 160 + 4096;
+		std::cout << "evict_trims_pools: peak " << peak << ", held at peak " << peaked - base << " bytes, after the groups were evicted " << left << " bytes (bound " << bound << ")\n";
+		check(left <= bound, "the pools are within a bound of the live need after " + std::to_string(peak) + " groups were evicted");
+	}
+}
+
 // The two-step append a completion driver uses: one turn in flight; nothing visible until
 // its barrier returns; a failed write fails the log.
 void staged_turns() {
@@ -812,7 +874,8 @@ int main(int argc, char** argv) {
 		{"newest_turn_damage", newest_turn_damage}, {"sector_verdicts", sector_verdicts}, {"stale_alias", stale_alias},
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
 		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
-		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn}};
+		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn},
+		{"leaves_during_a_turn", leaves_during_a_turn}, {"evict_trims_pools", evict_trims_pools}};
 	if (only == "cases") {  // CMakeLists' list of cases (each a ctest of its own) is the table's names
 		std::set<std::string> listed(argv + 2, argv + argc), table;
 		for (const auto& entry : cases) { table.insert(entry.first); }

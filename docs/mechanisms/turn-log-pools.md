@@ -12,8 +12,13 @@ They follow the live groups, not a past peak:
 2. Once the live groups are half the size they were sized for (or fewer), each pool keeps the same
    share of what it held (`held * groups / groups_`) and `groups_` takes the new count. At zero
    groups every pool is freed.
-3. Between halvings nothing is trimmed, so a retained pool is at most twice its live share and a
-   steady turn allocates nothing. Growth is the vectors' and maps' own.
+   While a turn is in flight the pools are inside it: `trim` does nothing and leaves `groups_` as it
+   was, so the leaves since are owed to `completed`, whose trim then sees the halving.
+3. Between halvings nothing is trimmed, so a pool sized by the group count (the stage vector, the spare
+   map nodes) is at most twice its live share, and a steady turn allocates nothing. The byte buffer
+   follows the largest turn's payload, not the group count: each halving trims it and the next large
+   turn grows it again (a host cycling between k and 2k groups does this once per cycle, never on a
+   steady turn). Growth is the vectors' and maps' own.
 4. A turn that forwards nothing releases the forward-copy vector (`forward_slice`).
 
 The pools are the stage vector, its byte buffer (`Staged::bytes`, sized by the largest turn's
@@ -21,4 +26,4 @@ payload), the spare map nodes and the forward-copy vector. Not trimmed: `Host::c
 each slot's `orphans_` vector once its orphans are removed, so a slot holds no capacity between
 commits.
 
-Test: `turn_log_test steady_turns_allocate_nothing`, `pools_shrink_as_groups_leave`.
+Test: `turn_log_test steady_turns_allocate_nothing`, `pools_shrink_as_groups_leave`, `evict_trims_pools`, `leaves_during_a_turn`.
