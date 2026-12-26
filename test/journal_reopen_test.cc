@@ -487,6 +487,7 @@ void park_count() {
 			parked += host.park(0);
 			if (low == 1) { first = heap::bytes.load(); }
 		}
+		const auto last = heap::bytes.load();  // after the parking: the busy turns below size the log's turn buffer, a cost of its own
 		// A busy group's turns past the retention window reclaim the parked groups' segments.
 		const std::uint64_t busy = ids + 1;
 		host.create_group(busy);
@@ -498,7 +499,6 @@ void park_count() {
 		const double per_turn = double(turns.log().stats().forward_scanned - scanned) / double(turns.log().stats().turns - forwarding);
 		std::cout << "park_count: the forward scan visits " << per_turn << " live records per turn over " << ids << " parked groups (" << turns.log().stats().forwarded_records - forwarded << " forwarded)\n";
 		check(turns.log().stats().forward_scanned > scanned && per_turn <= 2, "the forward scan runs and skips parked groups: " + std::to_string(per_turn) + " records per turn");
-		const auto last = heap::bytes.load();
 		const double slope = ids > batch ? double(last - first) / double(ids - batch) : 0;
 		std::uint64_t table = 0;
 		for (const auto& name : disk.list("host")) { if (name.starts_with("groups-")) { table += disk.view("host/" + name).size(); } }
