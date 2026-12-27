@@ -181,23 +181,26 @@ two 4 KiB artifacts, closed at its checkpoint, then deleted, beside a neighbor's
 macOS host (Intel, APFS, where the flush is `F_FULLFSYNC`), one exclusive job of five interleaved
 rounds of 50 deletes per arm and mode (261226-194312-68574e) times three commits: before the flush
 and the ordering points (journal:1c7dab5), the flush in every mode (journal:416c509), and the
-flush in plain mode only (journal:3b56cc7). Each cell is the median of the five runs' medians, and
-the range of their p90s:
+flush in plain mode only (journal:3b56cc7). Each cell gives the median and the mean of the five
+runs' medians and means, and the range of their p90s:
 
 | Mode | Before the flush | Flush in every mode | Flush in plain mode only |
 |---|---|---|---|
-| plain | 1.47 ms (p90 1.44-1.80) | 29.2 ms (p90 30.7-49.5) | 28.8 ms (p90 30.7-31.8) |
-| full | 108.0 ms (p90 110-113) | 127.1 ms (p90 131-134) | 109.4 ms (p90 131-153) |
+| plain | 1.47 ms, mean 1.47 (p90 1.44-1.80) | 29.2 ms, mean 29.0 (p90 30.7-49.5) | 28.8 ms, mean 28.9 (p90 30.7-31.8) |
+| full | 108.0 ms, mean 108.7 (p90 110-113) | 127.1 ms, mean 128.6 (p90 131-134) | 109.4 ms, mean 118.8 (p90 131-153) |
 
 In plain mode a delete costs about 27 ms more than with no flush, about 20 times as long: the
 flush (about 21 ms here, as each of the found's four) and the four ordering points
-(`F_BARRIERFSYNC`). In full mode it makes no flush and costs 1.4 ms (1.3%) more than before the
-flush, against 19 ms (18%) with it; the before arm's five medians span 2.0 ms. Its p90 is wider
-than before the flush, with the flush too: head flushing in full mode against head, alternated in
-a strict probe (261226-194959-609f73), ran medians of 130-166 ms against 105-145 and p90s of
-150-185 ms against 126-152. A delete runs once per deleted incarnation (strata's re-found, an
-application's drop), never on a write path. Linux is not measured; there the delete makes no flush,
-which would be a `syncfs` of the whole filesystem ([sync-mode](sync-mode.md)).
+(`F_BARRIERFSYNC`). In full mode it makes no flush. Its median is 1.4 ms (1.3%) over the
+no-flush commit, inside that arm's 2.0 ms spread of medians, against 19 ms (18%) with the flush.
+Its mean is 10.1 ms (9%) over, against 19.9 ms with the flush: about one delete in five takes
+about 150 ms, and the p90 is 20-40 ms over. That tail's cause is unknown, and it is not the
+flush's removal: in a strict probe alternating the head with the head flushing in full mode
+(261226-194959-609f73), the head without the flush has the lower mean in 6 of 6 paired rounds,
+by 4-37 ms, and the flushing head has the tail too (p90 150-185 ms). A delete runs once per
+deleted incarnation (strata's re-found, an application's drop), never on a write path. Linux is
+not measured; there the delete makes no flush, which would be a `syncfs` of the whole filesystem
+([sync-mode](sync-mode.md)).
 
 ## Tests
 
