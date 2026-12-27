@@ -135,7 +135,7 @@ point (`IO::order_files_and_directory`), as every table commit's are ([record-or
 |---|---|---|
 | an earlier unflushed commit of the slot (a close, unflushed as strata's re-found leaves it) before the delete's rename | that commit's rename over its torn bytes: the shard is damaged and every group of its slot reads `lost` | in plain mode the flush, the delete's first mutation; elsewhere that commit's own syncs |
 | a shard's bytes before its rename | the delete's rename over torn bytes, with the same loss | the `.pending` files' sync is an ordering point, in steps 2 and 4 and in the open's commit finishing a recorded delete (`mark_lost`) |
-| step 2's rename before step 3's removals, and a split's children before the split node's removal | the old entry with its artifacts gone (a closed group recovers a checkpoint whose files are missing), or one child of a split without the other (its groups read `lost`) | the directory sync after the renames is an ordering point; step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
+| step 2's rename before step 3's removals, and a split's children before the split node's removal | the old entry with its artifacts gone (a closed group recovers a checkpoint whose files are missing), or one child of a split without the other (its groups read `lost`) | the directory sync after the renames: in plain mode an ordering point precedes it; where a sync reaches the medium the sync itself persists the renames before any later write. Step 3's directory sync (or step 4's) makes the rename durable before the delete returns |
 | step 3's removals before step 4's rename | `mark = high` with artifacts left that no open probes again | step 4's ordering point, device-wide, orders the removals too |
 
 After a power cut the open reads what the disk kept, and its finishing commit orders its own
@@ -145,8 +145,10 @@ T13): its artifact removals never reach the disk ahead of that rename, in either
 
 Each ordering point is the platform's barrier: `F_BARRIERFSYNC` on macOS plain, `F_FULLFSYNC` on
 macOS full (where every sync already flushes), and `fsync` of the files and the directory on
-Linux and FreeBSD; an ordered commit syncs the directory once more than a plain one on every
-platform. The flush is `F_FULLFSYNC`, made on macOS plain only: completion's
+Linux and FreeBSD. The ordering point after a commit's renames is made only where a sync may
+stay in the drive's cache (`IO::syncs_need_device_flush()`, macOS plain); elsewhere the directory
+sync that follows persists the renames before any later write, and a point before it would only
+repeat it. The flush is `F_FULLFSYNC`, made on macOS plain only: completion's
 `IO::syncs_need_device_flush()` answers false for macOS full (every sync is already `F_FULLFSYNC`)
 and for Linux (where `fsync` reaches the medium and the flush would be a whole-filesystem
 `syncfs`), and an IO that does not say answers true, so it keeps the flush.
@@ -171,8 +173,9 @@ nothing once the first commit publishes its range (a deleted entry publishes `[h
 ## Cost
 
 A device flush (macOS plain only), two ordered shard commits (each one 4 KiB-bounded write, its
-files' sync and its directory sync as ordering points), one probe and unlink per serial in `[mark, high)`, and one
-more directory sync. A delete without artifacts makes one commit. On disk the deleted entry takes
+files' sync as an ordering point, the directory after the renames as another in plain mode, and
+a directory sync), one probe and unlink per serial in `[mark, high)`, and one more directory
+sync. In full mode that is five `F_FULLFSYNC`s: two per commit and the artifacts' directory sync. A delete without artifacts makes one commit. On disk the deleted entry takes
 45 bytes of its shard, less than the closed entry it replaces; in memory, nothing: a released
 group's open entry and its log positions leave memory with the delete.
 
@@ -194,10 +197,16 @@ flush (about 21 ms here, as each of the found's four) and the four ordering poin
 (`F_BARRIERFSYNC`). In full mode it makes no flush. Its median is 1.4 ms (1.3%) over the
 no-flush commit, inside that arm's 2.0 ms spread of medians, against 19 ms (18%) with the flush.
 Its mean is 10.1 ms (9%) over, against 19.9 ms with the flush: about one delete in five takes
-about 150 ms, and the p90 is 20-40 ms over. That tail's cause is unknown, and it is not the
-flush's removal: in a strict probe alternating the head with the head flushing in full mode
-(261226-194959-609f73), the head without the flush has the lower mean in 6 of 6 paired rounds,
-by 4-37 ms, and the flushing head has the tail too (p90 150-185 ms). A delete runs once per
+about 150 ms, and the p90 is 20-40 ms over. That tail was each commit's ordering point after
+its renames, now made in plain mode only. In full mode it was a second `F_FULLFSYNC` of the
+directory right before the directory sync's own: a trace of every sync call of 200 deletes
+(strict 261226-224715-3739a8, `PosixIO::replace_sync_calls`) shows seven `F_FULLFSYNC`s per
+delete. Five cost a device flush every time (median 20.4-20.7 ms); the two directory syncs right
+after an ordering point cost 0.01 ms (median) and a whole flush in 86 and 78 of the 200: 89
+deletes paid neither (median 106.2 ms), 58 one (127.8 ms) and 53 both (148.4 ms), 17.2 ms per
+delete on average. Five flushes are what journal:1c7dab5 made. The flush in full mode was not the
+cause: the flushing head has the tail too (strict 261226-194959-609f73, p90 150-185 ms). A
+delete runs once per
 deleted incarnation (strata's re-found, an application's drop), never on a write path. Linux is
 not measured; there the delete makes no flush, which would be a `syncfs` of the whole filesystem
 ([sync-mode](sync-mode.md)).
@@ -249,7 +258,9 @@ not measured; there the delete makes no flush, which would be a `syncfs` of the 
 - `flush_by_mode`: on faultfs's macOS full and plain, Linux and other models, the host's IO and a
   group's view answer `syncs_need_device_flush()` as the model does, the delete flushes the device
   once on macOS plain and never elsewhere, and where it makes no flush the returned delete
-  survives a power cut that keeps only what persisted.
+  survives a power cut that keeps only what persisted. The delete makes three directory syncs
+  and ordering points per commit on macOS plain and two elsewhere, plus the artifacts' sync, and
+  `replace_file` three and two: the ordering point after the renames is plain mode's alone.
 - `loop_thread`: two loops' threads each create, write, close or release, and at once delete
   their group, three times, with no handoff and the range table's owner check on; a delete from
   a thread that does not own the loop aborts on that check.

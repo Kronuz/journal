@@ -84,8 +84,8 @@ mode and the cut that leaves the record naming a missing or torn file.
 
 | Rows | Order | Fix |
 |---|---|---|
-| T3-T10 | 1, 2, 4 | Every table commit is ordered: its `.pending` files' sync and the directory after the renames are ordering points, then the directory is synced, so a returned close, `commit_closes` or park is durable. `Host::Order` goes; a found's commits still flush the device around the renames. |
-| T1, T2 | 1, 2, 4 | The layout's `replace_file` orders its file and every earlier push ahead of its rename, orders the directory after it, ahead of the old logs' removal, and syncs it. |
+| T3-T10 | 1, 2, 4 | Every table commit is ordered: its `.pending` files' sync is an ordering point, and so is the directory after the renames where a sync may stay in the drive's cache (`IO::syncs_need_device_flush()`); then the directory is synced, so a returned close, `commit_closes` or park is durable. Elsewhere that sync persists the renames before any later write, which is the order the point would give. `Host::Order` goes; a found's commits still flush the device around the renames. |
+| T1, T2 | 1, 2, 4 | The layout's `replace_file` orders its file and every earlier push ahead of its rename, orders the directory after it (where a sync may stay in the drive's cache), ahead of the old logs' removal, and syncs it. |
 | T13 | 3 | `Host::open` begins with an ordering point, before its first removal. |
 | L3, L8 | 1 | A checkpoint record's turn is ordered, staged or sealed, whatever order it was staged with (`turn_order`): the turn driver makes an ordering point before writing it, so a caller's files synced before the record precede it on the turn log's device. |
 | L1 | 1 | In macOS plain mode a turn's barrier, `File::sync_data`, is `F_BARRIERFSYNC` (completion's `sync_call`, faultlab's `call_for`; D198): still one call per turn, now ordering the turn ahead of every later write. Full mode and Linux are unchanged: their barrier is durable. |
@@ -96,9 +96,12 @@ mode and the cut that leaves the record naming a missing or torn file.
 
 In full mode each ordering point is `F_FULLFSYNC` with a directory `fsync`, so the fixes add a
 directory `fsync` where they replace a sync and one device flush where they add a point; on Linux
-an `fsync` of the files and the directory. A table commit in full mode makes three device flushes
-(two ordering points and the directory sync) where it made two before: the IO contract does not
-promise that an ordering point is durable, though PosixIO's full mode makes it so.
+an `fsync` of the files and the directory. A table commit in full mode makes two device flushes,
+as before the fixes: the files' ordering point and the directory sync. The contract does not
+promise that an ordering point is durable, so the commit keeps the sync; where a sync reaches the
+medium (`IO::syncs_need_device_flush()` false), the sync alone orders the renames ahead of every
+later write, and an ordering point before it would be a second `F_FULLFSYNC` whose cost varies
+from 0 to a whole device flush ([host-delete](host-delete.md), "Cost").
 
 ## L1: a turn and the next, in plain mode
 

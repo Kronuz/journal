@@ -10,6 +10,12 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- A table commit and the layout's `replace_file` order the directory after their renames only
+  where a sync may stay in the drive's cache (`IO::syncs_need_device_flush()`, macOS plain);
+  elsewhere the directory sync right after persists the renames itself. In macOS full mode the
+  point was a second `F_FULLFSYNC` that cost a whole device flush in about two commits of five:
+  a full-mode `Host::delete_group` makes five flushes again, as before its ordering points, and
+  loses its one-in-five ~150 ms tail ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md), "Cost").
 - `Host::delete_group` flushes the device first only where a sync may stay in the drive's cache,
   as completion's `IO::syncs_need_device_flush()` answers (macOS plain): macOS full mode, whose
   syncs are already `F_FULLFSYNC`, and Linux, where the flush was a whole-filesystem `syncfs`,

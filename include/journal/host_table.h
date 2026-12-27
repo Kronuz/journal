@@ -177,7 +177,8 @@ inline std::string read_file(IO& io, std::string_view name, std::uint64_t maximu
 }
 // Writes `name.pending`, orders it and every earlier write ahead of its rename over `name`
 // (docs/mechanisms/record-order.md, T1-T2), then orders the rename ahead of later changes and
-// syncs the directory, so it is durable on return as a table commit is.
+// syncs the directory (one call where a sync reaches the medium), so it is durable on return as
+// a table commit is.
 inline void replace_file(IO& io, const std::string& name, std::string_view bytes) {
 	const auto pending = name + ".pending";
 	io.remove(pending);
@@ -186,7 +187,7 @@ inline void replace_file(IO& io, const std::string& name, std::string_view bytes
 	File* files[1]{file.get()};
 	io.order_files_and_directory(files); file.reset();
 	io.replace(pending, name);
-	io.order_files_and_directory({});
+	if (io.syncs_need_device_flush()) { io.order_files_and_directory({}); }  // else the sync orders as it persists
 	io.sync_directory();
 }
 

@@ -531,8 +531,9 @@ private:
 		std::erase_if(shard, [](const auto& item) { return host_detail::filed(item.second); });
 	}
 	// Replaces the shards the groups' entries fall in: writes each `.pending`, orders them all with
-	// one ordering point, renames them, orders the directory, then syncs it, so the commit is durable
-	// when it returns (IO::order_files_and_directory promises order, not durability); the groups'
+	// one ordering point, renames them, orders the directory (where a sync may stay in the drive's
+	// cache), then syncs it, so the commit is durable when it returns
+	// (IO::order_files_and_directory promises order, not durability); the groups'
 	// views see their ranges. The ordering points keep every rename behind its bytes and every later
 	// removal (the caller's, a split node's, the log's) behind the renames, in every flush mode
 	// (docs/mechanisms/record-order.md). When a slot holds a founding, the device is also flushed
@@ -580,7 +581,8 @@ private:
 			if (!stored(write.shard)) { orphans_[write.shard.first].push_back(write.shard.second); }
 			io_->replace(host_detail::shard_name(write.shard) + ".pending", host_detail::shard_name(write.shard));
 		}
-		io_->order_files_and_directory({});
+		// Where a sync reaches the medium the directory sync orders as it persists: no second call.
+		if (io_->syncs_need_device_flush()) { io_->order_files_and_directory({}); }
 		io_->sync_directory();
 		if (founding) { io_->flush_device(); }
 		for (auto slot : slots) { std::vector<std::uint64_t>().swap(orphans_[slot]); }  // a slot keeps no capacity once its orphans are gone

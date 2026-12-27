@@ -731,7 +731,9 @@ void failed_flush(bool released) {
 // A1. The delete flushes the device exactly when a sync may stay in the drive's cache, faultlab's
 // macOS plain, and never where every sync reaches the medium (macOS full, Linux in either mode,
 // elsewhere); the host's IO and a group's view answer as the disk's model does. Where it makes no
-// flush, the returned delete survives a power cut that keeps only what persisted.
+// flush, the returned delete survives a power cut that keeps only what persisted. Each table
+// commit and replace_file orders the directory after the renames only where a sync stays cached:
+// elsewhere the directory sync persists them, and a second call is one more device flush.
 void flush_by_mode() {
 	const std::pair<fl::flush_mode, fl::sync_platform> modes[] = {{fl::flush_mode::full, fl::sync_platform::macos}, {fl::flush_mode::plain, fl::sync_platform::macos},
 		{fl::flush_mode::full, fl::sync_platform::linux_kernel}, {fl::flush_mode::plain, fl::sync_platform::linux_kernel}, {fl::flush_mode::full, fl::sync_platform::other},
@@ -748,12 +750,27 @@ void flush_by_mode() {
 			check(host_io(disk)->syncs_need_device_flush() == flushes, "the disk's IO answers whether a sync stays in the drive's cache" + at);
 			check(node.host->group_io(a)->syncs_need_device_flush() == flushes, "a group's view answers as the host's IO" + at);
 			const auto before = disk.operations(fl::op::flush_device);
+			const bool artifacts = !node.files(a).empty();
+			const auto directory_syncs = disk.operations(fl::op::sync_directory);
 			node.host->delete_group(a);
 			check(disk.operations(fl::op::flush_device) - before == (flushes ? 1u : 0u), "the delete flushes once where a sync stays cached, else never" + at);
+			// Per commit: the .pending files' ordering point, the one after the renames where a sync
+			// stays cached, the directory sync; and the artifacts' directory sync between the commits.
+			const std::uint64_t commits = artifacts ? 2 : 1, made = disk.operations(fl::op::sync_directory) - directory_syncs;
+			check(made == (flushes ? 3u : 2u) * commits + (artifacts ? 1u : 0u), "the delete makes " + std::to_string(made) + " directory syncs and ordering points" + at);
 			check(node.status(a) == j::GroupStatus::none && node.files(a).empty(), "the delete deletes" + at);
 		}
+		fl::filesystem layout;
+		layout.set_flush_mode(mode, platform);
+		const auto io = host_io(layout);
+		const auto replace_syncs = layout.operations(fl::op::sync_directory);
+		j::host_detail::replace_file(*io, "probe", "replaced");
+		check(layout.operations(fl::op::sync_directory) - replace_syncs == (flushes ? 3u : 2u), "replace_file orders after its rename only where a sync stays cached" + at);
 		if (flushes) { continue; }  // plain macOS promises a power loss nothing after the flush
-		disk.crash(0, {fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old});
+		const fl::crash_policy persisted{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
+		layout.crash(0, persisted);
+		check(j::host_detail::read_file(*host_io(layout), "probe", 64) == "replaced", "the returned replace_file survives a power cut" + at);
+		disk.crash(0, persisted);
 		Node node(disk);
 		check(node.status(a) == j::GroupStatus::none && node.host->entry(a)->state == j::GroupState::deleted, "the returned delete survives a power cut" + at);
 	}
