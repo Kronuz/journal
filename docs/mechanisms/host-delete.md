@@ -175,41 +175,44 @@ nothing once the first commit publishes its range (a deleted entry publishes `[h
 A device flush (macOS plain only), two ordered shard commits (each one 4 KiB-bounded write, its
 files' sync as an ordering point, the directory after the renames as another in plain mode, and
 a directory sync), one probe and unlink per serial in `[mark, high)`, and one more directory
-sync. In full mode that is five `F_FULLFSYNC`s: two per commit and the artifacts' directory sync. A delete without artifacts makes one commit. On disk the deleted entry takes
-45 bytes of its shard, less than the closed entry it replaces; in memory, nothing: a released
-group's open entry and its log positions leave memory with the delete.
+sync. In full mode that is five `F_FULLFSYNC`s: two per commit and the artifacts' directory
+sync. A delete without artifacts makes one commit. On disk the deleted entry takes 45 bytes of
+its shard, less than the closed entry it replaces; in memory, nothing: a released group's open
+entry and its log positions leave memory with the delete.
 
 `journal_delete_bench DIR full|plain N` times one `Host::delete_group` on `PosixIO`: a group with
 two 4 KiB artifacts, closed at its checkpoint, then deleted, beside a neighbor's batch. On this
 macOS host (Intel, APFS, where the flush is `F_FULLFSYNC`), one exclusive job of five interleaved
-rounds of 50 deletes per arm and mode (261226-194312-68574e) times three commits: before the flush
-and the ordering points (journal:1c7dab5), the flush in every mode (journal:416c509), and the
-flush in plain mode only (journal:3b56cc7). Each cell gives the median and the mean of the five
-runs' medians and means, and the range of their p90s:
+rounds of 50 deletes per arm (261226-232348-f094d7) times this commit's code against
+journal:d24d2f7, which also made the ordering point after the renames in full mode, and against
+journal:1c7dab5, before the flush and the ordering points, run twice per round for its A/A band.
+Each cell gives the median of the five runs' medians, the mean of their means with its range,
+and the range of their p90s:
 
-| Mode | Before the flush | Flush in every mode | Flush in plain mode only |
-|---|---|---|---|
-| plain | 1.47 ms, mean 1.47 (p90 1.44-1.80) | 29.2 ms, mean 29.0 (p90 30.7-49.5) | 28.8 ms, mean 28.9 (p90 30.7-31.8) |
-| full | 108.0 ms, mean 108.7 (p90 110-113) | 127.1 ms, mean 128.6 (p90 131-134) | 109.4 ms, mean 118.8 (p90 131-153) |
+| Mode | journal:1c7dab5 | journal:1c7dab5 again | journal:d24d2f7 | This code |
+|---|---|---|---|---|
+| full | 106.1 ms, mean 112.6 (107.5-130.7), p90 110.1-164.3 | 105.2 ms, mean 107.7 (106.4-108.3), p90 110.0-121.3 | 110.0 ms, mean 121.6 (113.0-145.6), p90 126.0-151.8 | 106.6 ms, mean 107.7 (105.9-109.0), p90 109.0-111.2 |
+| plain | | | 28.3 ms, mean 28.3 (27.4-29.0), p90 28.4-31.7 | 28.6 ms, mean 28.2 (27.3-28.9), p90 28.6-32.3 |
 
-In plain mode a delete costs about 27 ms more than with no flush, about 20 times as long: the
+In full mode a delete costs what it did before the ordering points: its mean and p90 fall inside
+journal:1c7dab5's A/A band (one of that arm's ten runs, at 130.7 ms, is the machine's noise), and
+13.9 ms (11%) under journal:d24d2f7's mean. journal:d24d2f7's tail was each commit's ordering
+point after its renames, a second `F_FULLFSYNC` of the directory right before the directory
+sync's own. A trace of every sync call of 200 deletes there (strict 261226-224715-3739a8,
+`PosixIO::replace_sync_calls`) shows seven `F_FULLFSYNC`s per delete. Five cost a device flush
+every time (median 20.4-20.7 ms); the two directory syncs right after an ordering point cost
+0.01 ms (median) and a whole flush in 86 and 78 of the 200: 89 deletes paid neither (median
+106.2 ms), 58 one (127.8 ms) and 53 both (148.4 ms), 17.2 ms per delete on average. The flush
+was not the cause: with it in full mode the tail stays (strict 261226-194959-609f73, p90
+150-185 ms).
+
+In plain mode a delete makes the same calls as before and costs about 27 ms more than with no
+flush (1.47 ms at journal:1c7dab5, exclusive 261226-194312-68574e), about 20 times as long: the
 flush (about 21 ms here, as each of the found's four) and the four ordering points
-(`F_BARRIERFSYNC`). In full mode it makes no flush. Its median is 1.4 ms (1.3%) over the
-no-flush commit, inside that arm's 2.0 ms spread of medians, against 19 ms (18%) with the flush.
-Its mean is 10.1 ms (9%) over, against 19.9 ms with the flush: about one delete in five takes
-about 150 ms, and the p90 is 20-40 ms over. That tail was each commit's ordering point after
-its renames, now made in plain mode only. In full mode it was a second `F_FULLFSYNC` of the
-directory right before the directory sync's own: a trace of every sync call of 200 deletes
-(strict 261226-224715-3739a8, `PosixIO::replace_sync_calls`) shows seven `F_FULLFSYNC`s per
-delete. Five cost a device flush every time (median 20.4-20.7 ms); the two directory syncs right
-after an ordering point cost 0.01 ms (median) and a whole flush in 86 and 78 of the 200: 89
-deletes paid neither (median 106.2 ms), 58 one (127.8 ms) and 53 both (148.4 ms), 17.2 ms per
-delete on average. Five flushes are what journal:1c7dab5 made. The flush in full mode was not the
-cause: the flushing head has the tail too (strict 261226-194959-609f73, p90 150-185 ms). A
-delete runs once per
-deleted incarnation (strata's re-found, an application's drop), never on a write path. Linux is
-not measured; there the delete makes no flush, which would be a `syncfs` of the whole filesystem
-([sync-mode](sync-mode.md)).
+(`F_BARRIERFSYNC`). A delete runs once per deleted incarnation (strata's re-found, an
+application's drop), never on a write path. Linux is not measured; there the delete makes no
+flush, which would be a `syncfs` of the whole filesystem ([sync-mode](sync-mode.md)), and one
+directory `fsync` less per commit.
 
 ## Tests
 
