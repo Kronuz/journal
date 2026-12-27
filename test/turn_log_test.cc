@@ -49,13 +49,13 @@
 #define TURN_LOG_TEST_NO_HEAP_COUNT 1
 #endif
 // fault_at = k makes the k-th allocation from then on throw bad_alloc (0: none).
-namespace { std::atomic<long long> live_bytes{0}, allocations{0}, fault_at{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
+namespace { std::atomic<long long> live_bytes{0}, allocations{0}, allocated{0}, fault_at{0}; [[maybe_unused]] constexpr std::size_t header = alignof(std::max_align_t); }
 #ifndef TURN_LOG_TEST_NO_HEAP_COUNT
 void* operator new(std::size_t size) {
 	if (fault_at.load() && --fault_at == 0) { throw std::bad_alloc(); }
 	auto* block = static_cast<unsigned char*>(std::malloc(size + header));
 	if (!block) { throw std::bad_alloc(); }
-	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size); ++allocations;
+	*reinterpret_cast<std::size_t*>(block) = size; live_bytes += static_cast<long long>(size); allocated += static_cast<long long>(size); ++allocations;
 	return block + header;
 }
 void operator delete(void* p) noexcept {
@@ -677,6 +677,81 @@ void steady_turns_allocate_nothing() {
 	}
 }
 
+// Groups that cycle between k and 2k keep the pools: k steady groups (the first carries 128 KiB a
+// turn, so the byte buffer is the largest pool) and k that join for one turn and leave after it. A
+// join cycle costs what the same join costs where the count never drops (k new groups replace the
+// k that joined last): the joining groups' own entries. A steady turn allocates nothing.
+void oscillation_keeps_pools() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "oscillation_keeps_pools: skipped, no heap count under TSan\n"; return;
+#endif
+	struct Cost { long long allocations = 0, bytes = 0, steady = 0; unsigned cycles = 0; };
+	const auto run = [](std::uint64_t k, bool drop) {
+		Directory directory("oscillation"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+		j::TurnLog log(io, identity, recovered, options);
+		Cost cost;
+		for (unsigned round = 0; round < 300; ++round) {
+			const bool join = round % 2 == 0;
+			const std::uint64_t first = round % 4 ? 2000 : 1000, last = round % 4 ? 1000 : 2000;  // this join's ids and the previous one's
+			std::vector<j::TurnRecord> batch;
+			for (std::uint64_t g = 1; g <= k; ++g) { batch.push_back(record(g, log.sequence(g) + 1, g == 1 ? std::size_t{128} << 10 : 16, j::TurnRecordKind::Checkpoint)); }
+			if (join) { for (auto g = first; g < first + k; ++g) { batch.push_back(record(g, 1, 16, j::TurnRecordKind::Checkpoint)); } }
+			const auto allocations_before = allocations.load(), bytes_before = allocated.load();
+			const auto segment = log.segment(), recycled = log.stats().segments_recycled;
+			log.append(batch);
+			if (join) { for (auto g = drop ? first : last; g < (drop ? first : last) + k; ++g) { log.forget(g); } }
+			if (round < 100 || log.segment() != segment || log.stats().segments_recycled != recycled) { continue; }  // warm-up, a rotation's own sets
+			if (join) { cost.allocations += allocations.load() - allocations_before; cost.bytes += allocated.load() - bytes_before; ++cost.cycles; }
+			else { cost.steady += allocations.load() - allocations_before; }
+		}
+		return cost;
+	};
+	for (std::uint64_t k : {std::uint64_t{1}, std::uint64_t{64}}) {
+		const auto cycle = run(k, true), reference = run(k, false);
+		const auto per = [](long long total, unsigned cycles) { return cycles ? total / cycles : -1; };
+		std::cout << "oscillation_keeps_pools: " << k << " <-> " << 2 * k << " groups, " << cycle.cycles << " join cycles: " << per(cycle.allocations, cycle.cycles) << " allocations, "
+			<< per(cycle.bytes, cycle.cycles) << " B each (count held at " << 2 * k << ": " << per(reference.allocations, reference.cycles) << ", " << per(reference.bytes, reference.cycles)
+			<< " B); steady turns " << cycle.steady << " allocations (count held: " << reference.steady << ")\n";
+		const std::string name = std::to_string(k) + " <-> " + std::to_string(2 * k) + " groups";
+		check(cycle.cycles > 0 && reference.cycles > 0, name + ": the cycles are counted");
+		check(cycle.allocations * reference.cycles == reference.allocations * cycle.cycles, name + ": a join cycle allocates only the joining groups' own entries");
+		check(cycle.bytes * reference.cycles == reference.bytes * cycle.cycles, name + ": a join cycle allocates only the joining groups' own bytes");
+		check(cycle.steady == 0 && reference.steady == 0, name + ": a steady turn between joins allocates nothing");
+	}
+}
+
+// A lasting drop still trims. From 4k groups to k, held 20 turns, the pools keep at most twice what a
+// log that only ever had k groups holds; from 2k to k, which is no trim, at most four times (the bound
+// between trims). Both plus 4 KiB.
+void lasting_drop_trims() {
+#ifdef TURN_LOG_TEST_NO_HEAP_COUNT
+	std::cout << "lasting_drop_trims: skipped, no heap count under TSan\n"; return;
+#endif
+	const auto retained = [](std::uint64_t peak, std::uint64_t survivors) {
+		Directory directory("lasting-drop"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
+		j::TurnRecovery recovered; j::TurnLogOptions options; options.segment_bytes = 16 << 20; options.block_bytes = 32 << 10;
+		j::TurnLog log(io, identity, recovered, options);
+		const auto batch = [&](std::uint64_t count) {
+			std::vector<j::TurnRecord> records;
+			for (std::uint64_t g = 1; g <= count; ++g) { records.push_back(record(g, log.sequence(g) + 1, 8, j::TurnRecordKind::Checkpoint)); }
+			return records;
+		};
+		log.append(batch(1));
+		const auto base = live_bytes.load();
+		for (int t = 0; t < 3; ++t) { log.append(batch(peak)); }
+		for (auto g = peak; g > survivors; --g) { log.forget(g); }
+		for (int t = 0; t < 20; ++t) { log.append(batch(survivors)); }
+		return live_bytes.load() - base;
+	};
+	for (std::uint64_t k : {std::uint64_t{16}, std::uint64_t{256}}) {
+		const auto fresh = retained(k, k), quarter = retained(4 * k, k), half = retained(2 * k, k);
+		std::cout << "lasting_drop_trims: " << k << " groups held 20 turns: from " << 4 * k << " retained " << quarter << " B, from " << 2 * k << " " << half << " B (never-peaked log " << fresh << " B)\n";
+		check(quarter <= 2 * fresh + 4096, "a lasting drop from " + std::to_string(4 * k) + " to " + std::to_string(k) + " groups trims the pools to their share");
+		check(half <= 4 * fresh + 4096, "a lasting drop from " + std::to_string(2 * k) + " to " + std::to_string(k) + " groups keeps at most four times the live share");
+	}
+}
+
 // A group forgotten before any turn counted one leaves no pool to size: trim must not divide by zero.
 void forget_before_any_turn() {
 	Directory directory("forget-first"); j::PosixIO io(directory.path, j::PosixIOOptions{j::FlushMode::plain}); auto owner = io.acquire_owner(true);
@@ -1007,8 +1082,8 @@ int main(int argc, char** argv) {
 		{"newest_turn_damage", newest_turn_damage}, {"sector_verdicts", sector_verdicts}, {"stale_alias", stale_alias},
 		{"checkpoints_and_guards", checkpoints_and_guards}, {"stale_bytes", stale_bytes}, {"staged_turns", staged_turns}, {"midwrite_reads", midwrite_reads},
 		{"reclamation", [] { for (std::uint64_t seed = 4; seed < 7; ++seed) { reclamation(seed); } }}, {"spare_ring_steady", spare_ring_steady},
-		{"steady_turns_allocate_nothing", steady_turns_allocate_nothing}, {"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn},
-		{"leaves_during_a_turn", leaves_during_a_turn}, {"evict_trims_pools", evict_trims_pools}, {"pools_keep_their_share", pools_keep_their_share},
+		{"steady_turns_allocate_nothing", [] { steady_turns_allocate_nothing(); oscillation_keeps_pools(); }},{"pools_shrink_as_groups_leave", pools_shrink_as_groups_leave}, {"forget_before_any_turn", forget_before_any_turn},
+		{"leaves_during_a_turn", leaves_during_a_turn}, {"evict_trims_pools", evict_trims_pools}, {"pools_keep_their_share", [] { pools_keep_their_share(); lasting_drop_trims(); }},
 		{"forwarding_starts_reuse_copies", forwarding_starts_reuse_copies}, {"trim_is_best_effort", trim_is_best_effort}};
 	if (only == "cases") {  // CMakeLists' list of cases (each a ctest of its own) is the table's names
 		std::set<std::string> listed(argv + 2, argv + argc), table;
