@@ -6,6 +6,15 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#journal) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-27
+
+### Changed
+
+- A Debug build aborts in `~Host` while a Store still holds a group, naming the misorder: a Host
+  outlives every Journal on it ([docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md)).
+  A Journal that ended after its Host was a use-after-free in `Host::unhold`. Release builds are
+  unchanged.
+
 ## 2026-12-26
 
 ### Changed
