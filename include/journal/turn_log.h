@@ -333,7 +333,6 @@ private:
 		if (groups * 4 > groups_) { groups_ = std::max(groups_, groups); return; }
 		auto share = [&](std::size_t held) { return held * groups / groups_; };
 		auto shrink = [&]<class Pool>(Pool& pool) { if (const auto keep = share(pool.capacity()); keep < pool.capacity()) { Pool fit; fit.reserve(keep); pool.swap(fit); } };
-		try { shrink(spare_.notes); } catch (const std::bad_alloc&) {}
 		try { shrink(spare_.bytes); } catch (const std::bad_alloc&) {}
 		try { shrink(copies_); } catch (const std::bad_alloc&) {}
 		try { next_nodes_.trim(share(next_nodes_.spare.size())); } catch (const std::bad_alloc&) {}
