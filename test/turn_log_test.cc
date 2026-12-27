@@ -841,8 +841,8 @@ void evict_trims_pools() {
 		const auto peaked = live_bytes.load();
 		for (std::uint64_t g = 1; g <= peak; ++g) { log.evict(g); }
 		const auto left = live_bytes.load() - base;
-		// Each evicted group keeps one live position: a map node and a one-entry vector (under 160 bytes).
-		const auto bound = static_cast<long long>(peak) * 160 + 4096;
+		// Each evicted group keeps one live position: a 72-byte map node and a 32-byte Live (104 bytes).
+		const auto bound = static_cast<long long>(peak) * 104 + 4096;
 		std::cout << "evict_trims_pools: peak " << peak << ", held at peak " << peaked - base << " bytes, after the groups were evicted " << left << " bytes (bound " << bound << ")\n";
 		check(left <= bound, "the pools are within a bound of the live need after " + std::to_string(peak) + " groups were evicted");
 	}

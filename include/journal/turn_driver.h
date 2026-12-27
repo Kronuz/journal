@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -167,6 +168,7 @@ public:
 	void evict(std::uint64_t group) {
 		if (staged(group)) { throw std::logic_error("the group has records staged or in flight"); }
 		log_.evict(group); recovered_.groups.erase(group); refused_.erase(group);
+		trim();
 	}
 	bool evicted(std::uint64_t group) const { return log_.evicted(group); }
 	std::vector<TurnRecord> live(std::uint64_t group) { return log_.live(group); }
@@ -190,6 +192,7 @@ public:
 			}
 		}
 		log_.forget(group); recovered_.groups.erase(group);
+		trim();
 	}
 	// A group's sealer (docs/mechanisms/turn-seal.md). Each turn calls it, on the loop and holding
 	// no lock of the driver's, after the turn's pending records and before encoding, and again
@@ -320,6 +323,7 @@ public:
 		recycle(flight);
 		// The next turn reuses this one's buffer, unless a turn begun meanwhile took one.
 		flight.clear(); if (!flight_.capacity()) { flight_ = std::move(flight); }
+		trim();
 		// A repeat sealer call failed while sealing this turn: its records are acknowledged above,
 		// then the driver fails with that call's error.
 		if (deferred_) { auto error = std::exchange(deferred_, nullptr); fail(error); std::rethrow_exception(error); }
@@ -731,6 +735,29 @@ private:
 		resume([](const detail::TurnWaiter& waiter) { return waiter.group != 0; }, detail::TurnWaiter::failed);
 	}
 
+	// The buffers (pending_, flight_, records_, order_) follow the live groups as TurnLog's pools do
+	// (docs/mechanisms/turn-log-pools.md): once the log holds a quarter of the groups they were sized for,
+	// each keeps the same share of its capacity. A turn in flight or a sealer's call owns them, so the leaves
+	// since are owed to the next completed(). A shrink is best-effort and never throws.
+	void trim() noexcept {
+		if (write_ || sealing_) { return; }
+		const std::size_t groups = log_.groups();
+		if (groups_ == 0 && groups == 0) { return; }
+		if (groups * 4 > groups_) { groups_ = std::max(groups_, groups); return; }
+		auto fit = [&]<class Pool>(Pool& pool) {
+			const auto keep = std::max(pool.capacity() * groups / groups_, pool.size());
+			if (keep >= pool.capacity()) { return; }
+			Pool smaller; smaller.reserve(keep);
+			for (auto& item : pool) { smaller.push_back(std::move(item)); }
+			pool.swap(smaller);
+		};
+		try { fit(pending_); } catch (const std::bad_alloc&) {}
+		try { fit(flight_); } catch (const std::bad_alloc&) {}
+		try { fit(records_); } catch (const std::bad_alloc&) {}
+		try { fit(order_); } catch (const std::bad_alloc&) {}
+		groups_ = groups;
+	}
+
 	// After a turn completes: hands each sealed record's payload, cleared, to the recycler of the
 	// sealer that sealed it while that sealer is registered; otherwise the payload is freed.
 	void recycle(std::vector<Pending>& items) {
@@ -760,6 +787,7 @@ private:
 	std::vector<Pending> pending_, flight_;
 	std::vector<TurnRecord> records_;  // start()'s, emptied between turns
 	std::vector<std::uint64_t> order_;  // seal_turn()'s, emptied between turns
+	std::size_t groups_ = 0;  // the live groups the buffers were last sized for
 	mutable std::mutex sealers_mutex_;  // the sealer table and running_; never held while a sealer runs
 	std::condition_variable sealer_done_;  // a sealer call finished
 	std::map<std::uint64_t, Sealing> sealers_;

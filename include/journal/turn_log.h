@@ -278,6 +278,8 @@ public:
 	std::uint64_t last_turn() const noexcept { return turn_; }
 	std::uint64_t segment() const noexcept { return segment_; }
 	std::uint64_t position() const noexcept { return offset_; }  // a data position in the current segment
+	// The groups the log holds in memory: the count its pools, and a driver's buffers, are sized by.
+	std::size_t groups() const noexcept { return sequences_.size(); }
 	std::uint64_t sequence(std::uint64_t group) const {
 		if (auto found = sequences_.find(group); found != sequences_.end()) { return found->second; }
 		auto found = evicted_.find(group); return found == evicted_.end() ? 0 : found->second.first + found->second.live.size() - 1;

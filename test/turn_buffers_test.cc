@@ -24,7 +24,8 @@
 // CTest entry per case:
 //   bytes    framing a record's header and body in place writes the plain framing's sealed sectors
 //   turns    a log's turns, rolling into new segments, write the plain framing's sectors at its offsets
-//   warm     a warm turn of 32 records from 8 groups allocates nothing in stage() or completed()
+//   warm     a warm turn of 32 records from 8 groups allocates nothing in stage() or completed();
+//            a driver's buffers follow its live groups down from a 4,096-record peak (trim)
 //   seal     a sealed turn through the driver allocates far less than one body: no copy at seal
 //   recycle  the driver hands each sealed body back once its turn completes; warm turns allocate nothing
 //   forward  a forward copy reads into the turn's buffer, allocating nothing, byte for byte
@@ -75,6 +76,13 @@ void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 #endif
+
+// Reaches TurnDriver's buffers with no change to it: explicit instantiation ignores access.
+template <class Tag, auto Member> struct Steal { friend constexpr auto steal(Tag) { return Member; } };
+struct PendingTag { friend constexpr auto steal(PendingTag); };
+struct FlightTag { friend constexpr auto steal(FlightTag); };
+struct RecordsTag { friend constexpr auto steal(RecordsTag); };
+struct OrderTag { friend constexpr auto steal(OrderTag); };
 
 namespace j = kronuz::journal;
 namespace d = j::turn_log_detail;
@@ -600,11 +608,83 @@ void power() {
 	}
 	std::cout << "power: " << points << " crash points\n";
 }
+
+// A7. A 4,096-group turn sizes the driver's four buffers (pending_, flight_, records_, order_) for
+// 4,096 records. As groups leave they follow the halving rule of TurnLog's pools
+// (docs/mechanisms/turn-log-pools.md): once the log holds a quarter of the groups the buffers were
+// sized for, each keeps that share of its capacity, so a capacity is at most four times its live
+// share. A turn in flight owns the buffers: the leaves since are owed to its completed(). The
+// survivors' next turn runs on the trimmed buffers and keeps them.
+}  // namespace
+template struct Steal<PendingTag, &j::TurnDriver::pending_>;
+template struct Steal<FlightTag, &j::TurnDriver::flight_>;
+template struct Steal<RecordsTag, &j::TurnDriver::records_>;
+template struct Steal<OrderTag, &j::TurnDriver::order_>;
+namespace {
+struct Caps { std::size_t pending, flight, records, order; bool operator==(const Caps&) const = default; };
+Caps caps(const j::TurnDriver& driver) {
+	return {(driver.*steal(PendingTag{})).capacity(), (driver.*steal(FlightTag{})).capacity(), (driver.*steal(RecordsTag{})).capacity(), (driver.*steal(OrderTag{})).capacity()};
+}
+std::string show(const Caps& c) { return std::to_string(c.pending) + "/" + std::to_string(c.flight) + "/" + std::to_string(c.records) + "/" + std::to_string(c.order); }
+// What the rule keeps of `held` after the groups fall from `from` to `to`: each leave (`each`) or only the last
+// (the leaves were owed to a turn's completed()) that reaches a quarter of the sized groups keeps its share.
+std::size_t followed(std::size_t held, std::uint64_t from, std::uint64_t to, bool each) {
+	std::uint64_t sized = from;
+	for (auto groups = each ? from - 1 : to; groups >= to; --groups) {
+		if (groups * 4 <= sized) { held = held * groups / sized; sized = groups; }
+		if (groups == to) { break; }
+	}
+	return held;
+}
+void trim() {
+	constexpr std::uint64_t peak = 4096;
+	const j::TurnLogOptions options{std::uint64_t{16} << 20, 32 << 10, 1, 100, 1 << 20};
+	for (const bool in_flight : {false, true}) {
+		for (const std::uint64_t survivors : {std::uint64_t{1500}, std::uint64_t{1024}, std::uint64_t{64}, std::uint64_t{1}, std::uint64_t{0}}) {
+			if (in_flight && !survivors) { continue; }
+			const auto at = std::string(in_flight ? "during a turn" : "between turns") + ", " + std::to_string(peak) + " -> " + std::to_string(survivors) + " groups";
+			fl::filesystem disk; fl::io io(disk);
+			j::TurnDriver driver(io, identity, options);
+			const int owner = 0;
+			const auto write = [&](const j::TurnLog::TurnWrite& turn) {
+				check(turn.file->write_at(turn.offset, turn.bytes) == turn.bytes.size(), "the turn is written: " + at);
+				driver.log().flush(turn); driver.completed();
+			};
+			for (std::uint64_t g = 1; g <= peak; ++g) { driver.seal(g, [](std::uint64_t, bool) -> std::optional<j::TurnRecord> { return std::nullopt; }, &owner); }
+			for (std::uint64_t g = 1; g <= peak; ++g) { driver.stage(record(g, 1, 8)); }
+			write(driver.begin());
+			const auto held = caps(driver);
+			check(held.pending >= peak && held.flight >= peak && held.records >= peak && held.order >= peak, "the peak turn sized every buffer for its records: " + at + ": " + show(held));
+			std::optional<j::TurnLog::TurnWrite> flying;
+			if (in_flight) { driver.stage(record(1, 2, 8)); flying = driver.begin(); }
+			for (std::uint64_t g = peak; g > survivors; --g) { driver.forget(g); }
+			if (in_flight) {
+				check(caps(driver) == held, "a turn in flight keeps the buffers it uses: " + at + ": " + show(caps(driver)));
+				write(*flying);
+			}
+			const Caps expected{followed(held.pending, peak, survivors, !in_flight), followed(held.flight, peak, survivors, !in_flight),
+				followed(held.records, peak, survivors, !in_flight), followed(held.order, peak, survivors, !in_flight)};
+			const auto left = caps(driver);
+			std::cout << "trim: " << at << ", capacities pending/flight/records/order " << show(held) << " -> " << show(left) << "\n";
+			check(left == expected, "the buffers keep the halving rule's share: " + at + ": " + show(left) + ", expected " + show(expected));
+			// Whatever the rule keeps is at most four times the live groups (none once no group is left).
+			if (survivors * 4 <= peak) {
+				const auto within = [&](std::size_t c) { return c <= survivors * 4; };
+				check(within(left.pending) && within(left.flight) && within(left.records) && within(left.order), "every buffer is within four times the live groups: " + at + ": " + show(left));
+			}
+			if (!survivors) { continue; }
+			for (std::uint64_t g = 1; g <= survivors; ++g) { driver.stage(record(g, in_flight && g == 1 ? 3 : 2, 8)); }
+			write(driver.begin());
+			check(caps(driver) == left, "the survivors' next turn runs on the trimmed buffers: " + at + ": " + show(caps(driver)));
+			for (std::uint64_t g = 1; g <= survivors; ++g) { check(driver.sequence(g) == (in_flight && g == 1 ? 3 : 2), "the survivor's records are durable: group " + std::to_string(g) + ", " + at); }
+		}
+	}
+}
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::vector<std::pair<std::string, std::function<void()>>> cases{
-		{"bytes", bytes}, {"turns", turns}, {"warm", warm}, {"seal", seal}, {"recycle", recycle}, {"forward", forward}, {"power", power},
+		{"bytes", bytes}, {"turns", turns}, {"warm", [] { warm(); trim(); }}, {"seal", seal}, {"recycle", recycle}, {"forward", forward}, {"power", power},
 	};
 	const std::string only = argc > 1 ? argv[1] : "";
 	if (!heap_counted) { std::cout << "allocation checks skipped: TSan's runtime defines operator new, so the heap is not counted\n"; }
