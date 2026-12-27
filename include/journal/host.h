@@ -98,7 +98,8 @@ enum class Close { now, deferred };
 // The host: its directory's lock, layout and group table, and one turn driver per loop. Opening
 // recovers every loop's log of the stored generation and marks the ids recovery calls lost in
 // the table before anything else; another L re-partitions first. Stores (store.h) open on it
-// and must not outlive it.
+// and must not outlive it: a Host outlives every Journal on it, and a Debug build aborts at
+// ~Host while a Store still holds a group.
 class Host {
 public:
 	Host(std::shared_ptr<IO> io, Identity identity, HostOptions options = {}) : io_(std::move(io)), identity_(identity), options_(options) {
@@ -109,6 +110,7 @@ public:
 	}
 	Host(const Host&) = delete;
 	Host& operator=(const Host&) = delete;
+	~Host() { assert(holds_.empty() && "a Host outlives every Journal on it: a Store still holds a group, and its Journal's end would unhold on a destroyed Host"); }
 
 	std::uint32_t loops() const noexcept { return loops_; }
 	std::uint64_t generation() const noexcept { return generation_; }

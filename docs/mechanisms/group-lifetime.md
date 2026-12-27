@@ -24,7 +24,9 @@ durable, and without reopening the Host.
    the group into the host's table, or stages its record there, and ends the hold at once. A Store that
    cannot close, fenced or with batches no checkpoint covers, ends its hold when its Journal ends:
    when the Store and every operation that holds the Journal are gone. Escaped readers do not
-   extend it; they read immutable artifacts.
+   extend it; they read immutable artifacts. The Host outlives every Journal on it: a Debug build
+   aborts in `~Host`, naming the misorder, while a Store still holds a group; Release builds
+   do not check, and a Journal that ends after its Host unholds on a destroyed Host.
 3. **Records settle first.** While records a Store staged are still pending or in flight in the
    group's turn driver, the group is busy too, even after its hold ended (a `create` whose first
    record is staged leaves such a record with no operation behind it). Once the turn completes,

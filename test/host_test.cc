@@ -755,6 +755,45 @@ void handoff_close() {
 	check(node.host->status(7) == j::GroupStatus::closed, "the table holds the group closed");
 }
 
+// Whether `run` aborts with `text` on stderr, run in a forked child (this process must hold no
+// other thread); a child that returns exits 0.
+bool aborts_saying(const std::function<void()>& run, const std::string& text) {
+	std::cout.flush(); std::cerr.flush();
+	int fds[2];
+	if (::pipe(fds) != 0) { return false; }
+	const auto child = ::fork();
+	if (child == 0) {
+		::close(fds[0]); ::dup2(fds[1], STDERR_FILENO);
+		try { run(); } catch (...) { ::_exit(2); }
+		::_exit(0);
+	}
+	::close(fds[1]);
+	std::string said;
+	char chunk[512];
+	for (ssize_t got; (got = ::read(fds[0], chunk, sizeof chunk)) > 0;) { said.append(chunk, static_cast<std::size_t>(got)); }
+	::close(fds[0]);
+	int status = 0;
+	return child > 0 && ::waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT && said.find(text) != std::string::npos;
+}
+
+// hunt-host-outlives-journals A1. A Host destroyed while a Store holds a group aborts in a Debug
+// build with a message naming the misorder, where it was a use-after-free when the Store ended;
+// the right order, and a Host whose Stores all closed, destroy quietly.
+void host_outlives() {
+	fl::filesystem disk;
+	if (owner_checked) {
+		check(aborts_saying([&] {
+			auto* node = new Node(disk);  // never destroyed: the child ends without the Store's use-after-free
+			node->store(7);
+			node->host.reset();
+		}, "a Host outlives every Journal on it"), "a Host destroyed under a held group aborts naming the misorder");
+	} else {
+		std::cout << "host_outlives: NDEBUG build, no check to abort\n";
+	}
+	check(!aborts_saying([&] { Node node(disk); node.store(7); }, ""), "a Host destroyed after its Stores does not abort");
+	check(!aborts_saying([&] { Node node(disk); node.checkpoint(7, "state"); node.store(7).close(); node.stores.clear(); node.host.reset(); }, ""), "a Host whose Stores all closed destroys quietly");
+}
+
 // One owner lock, the directory's own (what strata's cold tier takes): a second host on the
 // directory is refused while the first holds it.
 void lock() {
@@ -1218,7 +1257,7 @@ int main(int argc, char** argv) {
 	const std::vector<std::pair<std::string, void (*)()>> cases{
 		{"flush_device", flush_device}, {"names", names}, {"reclaim_isolation", reclaim_isolation}, {"census", census},
 		{"closed_reopen", closed_reopen}, {"recreate", recreate}, {"failed_close", failed_close}, {"failed_reopen", failed_reopen}, {"close_in_doubt", close_in_doubt}, {"failed_close_crash", failed_close_crash}, {"loop_slots", loop_slots}, {"close_behind", close_behind},
-		{"sealer_close", sealer_close}, {"sealer_close_crash", sealer_close_crash}, {"second_recovery", second_recovery}, {"lock", lock}, {"view_sweep", view_sweep}, {"closed_view", closed_view},
+		{"sealer_close", sealer_close}, {"sealer_close_crash", sealer_close_crash}, {"second_recovery", second_recovery}, {"lock", lock}, {"host_outlives", host_outlives}, {"view_sweep", view_sweep}, {"closed_view", closed_view},
 		{"loop_views", loop_views}, {"loop_handoff", loop_handoff}, {"handoff_close", handoff_close}, {"handoff_scope", handoff_scope},
 		{"idle_crash", idle_crash}, {"idle_damage", idle_damage},
 		{"split_crash", split_crash}, {"table_damage", table_damage}, {"park_mid_turn", park_mid_turn}, {"split_stale_node", split_stale_node},

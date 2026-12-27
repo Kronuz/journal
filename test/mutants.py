@@ -413,6 +413,10 @@ MUTANTS = {
     "append-under-newer": ("include/journal/journal.h",
         "\t\tif (!header_verifies(seal, offset, header)) { return 0; }\n\t\tjudge(batch_format, header);\n", "\t\tif (!header_verifies(seal, offset, header) || !batch_format.reads(*batch_format.version(header))) { return 0; }\n",
         "journal_host_test", ["compat_writers"]),
+    # A1: a Host destroyed under a held group goes unchecked: its Journal's end then unholds on freed memory.
+    "host-skips-outlive-check": ("include/journal/host.h",
+        "~Host() { assert(holds_.empty() &&", "~Host() { assert(true &&",
+        "journal_host_test", ["host_outlives"]),
 }
 
 def build(name, flags):
