@@ -15,6 +15,8 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   syncs are already `F_FULLFSYNC`, and Linux, where the flush was a whole-filesystem `syncfs`,
   make none. Every crash case keeps the group whole or gone in both modes
   ([docs/mechanisms/host-delete.md](docs/mechanisms/host-delete.md), "Ordering" and "Cost").
+- Pins completion:202429c (`IO::syncs_need_device_flush`) and faultlab:0159c48 (faultfs
+  models the query, faultlab:4f2664b; it pins completion:202429c).
 
 ## 2026-12-16
 
