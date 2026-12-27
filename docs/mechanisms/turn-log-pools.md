@@ -33,6 +33,30 @@ payload), the spare map nodes and the forward-copy vector. Not trimmed: `Host::c
 each slot's `orphans_` vector once its orphans are removed, so a slot holds no capacity between
 commits.
 
+## TurnDriver's buffers
+
+> `TurnDriver::trim` in `include/journal/turn_driver.h`.
+
+The driver's own buffers hold the records of a turn: `pending_` (staged and sealed records), `flight_`
+(the turn in flight), `records_` (the records `start` hands the log) and `order_` (the sealers' round).
+A turn of N records leaves each at N slots of capacity, so a 4,096-record peak left about 1 MB per loop.
+They follow the log's live groups (`TurnLog::groups`) by the same halving rule as the pools:
+
+1. `groups_` is the group count the buffers were last sized for; `completed`, `forget` and `evict` compare
+   it with the log's count.
+2. Once the live groups are a quarter of it (or fewer), each buffer keeps the same share of its capacity
+   (`capacity * groups / groups_`, never below what it holds now) and `groups_` takes the new count. At zero
+   groups each is freed. Between trims nothing is trimmed, so a capacity is at most four times its live
+   share, and a steady turn at a stable group count allocates nothing (a k <-> 2k cycle never trims).
+3. A turn in flight (`flight_` and `records_` are inside it) and a sealer's call (`order_`, and `pending_`
+   under its loop) own the buffers: `trim` does nothing and leaves `groups_`, so the leaves since are owed to
+   the turn's `completed`.
+4. A shrink is best-effort and `trim` is `noexcept`, as the pools': one that cannot allocate keeps its buffer
+   until the next trim.
+
+Test: `turn_buffers_test warm` (its `trim` part: a 4,096-group peak, leaving between turns and during one);
+the steady turns that allocate nothing are `warm`, `seal` and `recycle`.
+
 An evicted group's own state is not a pool. `evict` keeps the positions of the group's live records
 (`evicted_`, `turn_log.h:104-116`, `Evicted` at `:336`), so retention keeps and forwards them and
 `live()` restores the group (`:145-150`). Each costs one 72 B map node plus 32 B per live record (a
