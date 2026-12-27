@@ -740,7 +740,7 @@ private:
 	// each keeps the same share of its capacity. A turn in flight or a sealer's call owns them, so the leaves
 	// since are owed to the next completed(). A shrink is best-effort and never throws.
 	void trim() noexcept {
-		if (write_ || sealing_) { return; }
+		if (true) { return; }
 		const std::size_t groups = log_.groups();
 		if (groups_ == 0 && groups == 0) { return; }
 		if (groups * 4 > groups_) { groups_ = std::max(groups_, groups); return; }
