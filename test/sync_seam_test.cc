@@ -108,26 +108,30 @@ private:
 const j::Identity host_identity{'H', 'O', 'S', 'T'};
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
 
-// A host's table commit orders its shard file through the seam, orders its renames, then syncs the
-// directory once (docs/mechanisms/record-order.md).
+// A host's table commit orders its shard file through the seam, orders its renames where a sync
+// may stay in the drive's cache, then syncs the directory once (docs/mechanisms/record-order.md).
 void host_table() {
-	fl::filesystem disk; disk.make_directory("host");
-	auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
-	j::Host host(io, host_identity, j::HostOptions{1, turn_options});
-	const auto opened = io->counts;
-	expect(opened.direct + opened.direct_data, 0, "opening the host syncs no file past the seam");
-	check(opened.seam_data >= 1, "the turn log's open record flushes through the seam");
-	check(opened.seam >= 1, "the layout record's sync reaches the seam");
-	host.create_group(7); host.commit_transitions(0);
-	expect(io->counts.seam - opened.seam, 1, "a table commit takes its shard file through the seam once");
-	expect(io->counts.direct - opened.direct, 0, "a table commit syncs no file past the seam");
-	expect(io->counts.orders - opened.orders, 2, "a table commit makes two ordering points, before and after its renames");
-	expect(io->counts.directory - opened.directory, 1, "a table commit syncs the directory once");
+	for (const auto mode : {fl::flush_mode::full, fl::flush_mode::plain}) {
+		const auto at = std::string(mode == fl::flush_mode::plain ? " (macOS plain)" : " (macOS full)");
+		fl::filesystem disk; disk.set_flush_mode(mode, fl::sync_platform::macos); disk.make_directory("host");
+		auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
+		j::Host host(io, host_identity, j::HostOptions{1, turn_options});
+		const auto opened = io->counts;
+		expect(opened.direct + opened.direct_data, 0, "opening the host syncs no file past the seam" + at);
+		check(opened.seam_data >= 1, "the turn log's open record flushes through the seam" + at);
+		check(opened.seam >= 1, "the layout record's sync reaches the seam" + at);
+		host.create_group(7); host.commit_transitions(0);
+		expect(io->counts.seam - opened.seam, 1, "a table commit takes its shard file through the seam once" + at);
+		expect(io->counts.direct - opened.direct, 0, "a table commit syncs no file past the seam" + at);
+		const std::size_t points = mode == fl::flush_mode::plain ? 2 : 1;  // after the renames only where a sync stays cached
+		expect(io->counts.orders - opened.orders, points, "a table commit makes an ordering point before its renames, and one after where a sync stays cached" + at);
+		expect(io->counts.directory - opened.directory, 1, "a table commit syncs the directory once" + at);
+	}
 }
 
 // journal-clean-close A4: N closes staged (Close::deferred) sync nothing; one commit_closes then
-// orders their shard files with one ordering point, its renames with another, and syncs the
-// directory once, where N closes made now do each N times.
+// orders their shard files with one ordering point, its renames with another where a sync may
+// stay in the drive's cache, and syncs the directory once, where N closes made now do each N times.
 void commit_closes() {
 	fl::filesystem disk; disk.make_directory("host");
 	auto io = std::make_shared<CountingIO>(std::make_shared<fl::io>(disk, "host"));
@@ -142,11 +146,12 @@ void commit_closes() {
 	for (std::uint64_t group = 1; group <= groups; ++group) { host.close_group(group, 1, "m1", j::Close::deferred); }
 	expect(io->counts.seam - before.seam + io->counts.orders - before.orders + io->counts.directory - before.directory, 0, "staging " + std::to_string(groups) + " closes syncs nothing");
 	expect(host.commit_closes(), groups, "commit_closes closes every staged group");
-	expect(io->counts.orders - before.orders, 2, "one commit_closes makes two ordering points");
+	const std::size_t points = io->syncs_need_device_flush() ? 2 : 1;
+	expect(io->counts.orders - before.orders, points, "one commit_closes makes the ordering points of one commit");
 	expect(io->counts.directory - before.directory, 1, "and syncs the directory once");
 	before = io->counts;
 	for (std::uint64_t group = groups + 1; group <= 2 * groups; ++group) { host.close_group(group, 1, "m1"); }
-	expect(io->counts.orders - before.orders, 2 * groups, "the same closes made now make two each");
+	expect(io->counts.orders - before.orders, points * groups, "the same closes made now make one commit's each");
 	expect(io->counts.directory - before.directory, groups, "and sync the directory once each");
 	for (std::uint64_t group = 1; group <= 2 * groups; ++group) { check(host.status(group) == j::GroupStatus::closed, "group " + std::to_string(group) + " is closed"); }
 }
