@@ -10,6 +10,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
+- `TurnLog` trims its pools once the live groups fall to a quarter of what they were sized for, not
+  a half, so a host cycling between k and 2k groups keeps them: a 1 <-> 2 cycle with 128 KiB a turn
+  allocates 3 times (184 B), where it made 7 (133,496 B) and 2 more on the next steady turn. Between
+  trims a pool holds at most four times its live share ([docs/mechanisms/turn-log-pools.md](docs/mechanisms/turn-log-pools.md)).
 - A Debug build aborts in `~Host` while a Store still holds a group, naming the misorder: a Host
   outlives every Journal on it ([docs/mechanisms/group-lifetime.md](docs/mechanisms/group-lifetime.md)).
   A Journal that ended after its Host was a use-after-free in `Host::unhold`. Release builds are

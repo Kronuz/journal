@@ -850,7 +850,8 @@ void evict_trims_pools() {
 
 // A 4,096-group peak, then all but `survivors` leave by each path (forget, evict, forget while a turn
 // is in flight): the pools keep at most twice what a log that only ever had `survivors` groups holds
-// (the doc's bound between halvings), plus 4 KiB, plus each evicted group's own position (under 160 B).
+// (each survivor count is the peak over a power of 4, where the pools trim to their share), plus
+// 4 KiB, plus each evicted group's own position (under 160 B).
 void pools_keep_their_share() {
 #ifdef TURN_LOG_TEST_NO_HEAP_COUNT
 	std::cout << "pools_keep_their_share: skipped, no heap count under TSan\n"; return;
@@ -958,16 +959,16 @@ void trim_is_best_effort() {
 					fault_at = 0; if (k == 0) { counted = allocations.load() - before; }
 				};
 				if (!in_completed) {
-					for (auto g = peak; g > 33; --g) { log.forget(g); }
-					call([&] { log.forget(33); });
+					for (auto g = peak; g > 17; --g) { log.forget(g); }
+					call([&] { log.forget(17); });  // the leave to a quarter of the peak, which trims
 				} else {
 					const auto write = log.stage(batch(1, j::TurnRecordKind::Checkpoint));
-					for (auto g = peak; g > 32; --g) { log.forget(g); }
+					for (auto g = peak; g > 16; --g) { log.forget(g); }
 					check(write.file->write_at(write.offset, write.bytes) == write.bytes.size(), "the host writes the staged bytes");
 					write.file->sync_data();
 					call([&] { log.completed(); });
 				}
-				for (int t = 0; t < 3; ++t) { log.append(batch(32, j::TurnRecordKind::Checkpoint)); }
+				for (int t = 0; t < 3; ++t) { log.append(batch(16, j::TurnRecordKind::Checkpoint)); }
 			}
 			const std::string name = std::string(in_completed ? "completed" : "forget") + " with allocation " + std::to_string(k) + " failing";
 			check(!threw, name + " does not throw");

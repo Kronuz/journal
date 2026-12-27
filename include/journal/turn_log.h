@@ -321,13 +321,14 @@ private:
 		}
 	};
 	// The pools (the stage vector, its byte buffer, the forward copies and the spare map nodes) follow the live
-	// groups: once they halve from their peak, each pool keeps the same share of what it held. Steady turns never
-	// trim. A shrink is best-effort: one that cannot allocate keeps its buffer, so a leave never throws once done.
+	// groups: once they fall to a quarter of their peak, each pool keeps the same share of what it held, so a
+	// k <-> 2k cycle never regrows one. A shrink is best-effort: one that cannot allocate keeps its buffer, so
+	// a leave never throws once done.
 	void trim() noexcept {
 		if (staged_) { return; }  // the pools ride in the staged turn: completed() trims what the leaves since owe
 		const std::size_t groups = sequences_.size();
 		if (groups_ == 0 && groups == 0) { return; }
-		if (groups * 2 > groups_) { groups_ = std::max(groups_, groups); return; }
+		if (groups * 4 > groups_) { groups_ = std::max(groups_, groups); return; }
 		auto share = [&](std::size_t held) { return held * groups / groups_; };
 		auto shrink = [&]<class Pool>(Pool& pool) { if (const auto keep = share(pool.capacity()); keep < pool.capacity()) { Pool fit; fit.reserve(keep); pool.swap(fit); } };
 		try { shrink(spare_.notes); } catch (const std::bad_alloc&) {}
