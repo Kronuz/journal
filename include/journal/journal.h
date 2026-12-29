@@ -60,7 +60,7 @@ struct Frontier {
 	// with any has sequence >= base_sequence and the consumer takes the later of it and its own.
 	std::string closed;
 	// What the recovery that opened this session truncated; zero after a create and for a shared
-	// group (its turn log is the host's). Kept, unchanged, by every later frontier of the session.
+	// group (its turn log is its loop's). Kept, unchanged, by every later frontier of the session.
 	Truncation truncated;
 };
 
