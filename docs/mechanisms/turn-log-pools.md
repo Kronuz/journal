@@ -21,17 +21,50 @@ They follow the live groups, not a past peak:
    allocations, 184 B a cycle; a trim at a half made 7 and 133,496 B, and 2 more on the steady turn
    after). The byte buffer follows the largest turn's payload, not the group count: each trim cuts it
    to its share and the next large turn grows it again, so only a cycle across a quarter (k <-> 4k)
-   regrows it, once per cycle, never on a steady turn. The forward-copy vector follows the largest slice the same way: it keeps its capacity
-   between forwarding runs, so a turn that starts one does not regrow it. Nor does it open a file:
-   `begin_segment` keeps the filled segment's writer as its reader (`readers_`, one descriptor per
-   data segment until `reclaim` releases it), so the forwarded copies read through it. Growth is the vectors' and maps' own.
+   regrows it, once per cycle, never on a steady turn. The forward-copy vector follows the largest slice
+   the same way: it keeps its capacity between forwarding runs, so a turn that starts one does not regrow
+   it, and the forwarded copies read through the writer's own descriptor ("Descriptors"). Growth is the
+   vectors' and maps' own.
 4. A shrink is best-effort: one whose smaller buffer cannot be allocated keeps the old one until the next
    trim, and `trim` is `noexcept`, so `forget`, `evict` and `completed` never throw after taking effect.
+5. "A steady turn allocates nothing" counts the turns of a stable group count that rotate no segment, once
+   warm. Four things are outside it, each bounded:
+   - Warm-up: a pool's first growth to a new high.
+   - A rotation: the turn that opens a segment allocates its own sets and maps.
+   - Regrowth after a trim, once per trim: the pools are cut to their share and the turns after need
+     more. Dropping from 80 groups to 20 (a quarter) with forwarding running (retain 2, 600 B slices)
+     allocates 3 times on 2 turns, once per drop: 1 on a turn that forwards nothing and 2 on the first
+     turn that forwards a slice, which came 0, 97 and 1 turns after the drop in three cycles. Dropping to 40 is
+     no trim and allocates nothing. Back at 80 groups the turns allocate nothing again.
+   - A reopened log: a found segment's first read opens its descriptor. Four found segments cost 212 and
+     214 allocations over 4 turns (the fresh process's pools included), the last on round 14, then none.
+
+   Job 261229-113354-7b3bfb (`regrow`, `reopen`) shows each count.
 
 The pools are the stage vector, its byte buffer (`Staged::bytes`, sized by the largest turn's
 payload), the spare map nodes and the forward-copy vector. Not trimmed: `Host::commit`'s `nodes_[slot]`, which holds the stored shards. `Host::commit` frees
 each slot's `orphans_` vector once its orphans are removed, so a slot holds no capacity between
 commits.
+
+## Descriptors
+
+> `TurnLog::begin_segment`, `reclaim` and `reader` in `include/journal/turn_log.h`.
+
+A `TurnLog` is one per loop, on the loop's prefixed view of the host directory (so a host of L loops has L,
+[host-layout](../design/host-layout.md)), and it holds one open descriptor per data segment, not a fixed few:
+
+1. The segment being written is `file_`. `begin_segment` moves the segment it just filled into `readers_`,
+   so each filled segment keeps the descriptor that wrote it, and the forwarded copies read through it.
+   `reclaim` erases the reader when it releases the segment, and closing the log closes every one.
+2. Each spare segment (`spare_segments`, 1 by default) holds one more.
+3. A segment the log did not write in this process (found at recovery) opens on its first read (`reader`).
+
+The data segments are the log's own segment files, and `retain_segments` does not bound them: retention moves records forward only a slice a turn
+(`forward_bytes`), so a log whose live bytes outrun forwarding holds more data segments than
+`retain_segments`, and a descriptor for each. With 300 cold groups of 300 B (about 3 segments of live bytes)
+forwarded 600 B a turn, `retain_segments` 2 and 1 spare, rounds 500 to 1,499 held 26 data segments and 26
+log descriptors; the same run with `begin_segment` not keeping the writer (readers opened on demand) held 2
+(job 261229-113354-7b3bfb, `lag`). The descriptors are the price of a forwarding start that opens no file.
 
 ## TurnDriver's buffers
 

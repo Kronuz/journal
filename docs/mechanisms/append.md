@@ -65,7 +65,7 @@ The owned manifest's frontier is its generation's start: `offset` the file heade
    cut the next recovery reports what the disk kept of it (R16). A first append that made its
    cut and then died loses the report ("The first append"). A clean reopen reports zero. Every
    later frontier of the session keeps the report; a create and a shared group report zero (a
-   group's batches are in the host's turn log).
+   group's batches are in its loop's turn log).
 5. Recovery ends with the data file's `SyncData`: the batch a killed process wrote and never
    synced is read back whole and replayed, so it reaches the device before the consumer acts on
    it ([recovery-sync](recovery-sync.md)). Then the directory sync seals a manifest a dead

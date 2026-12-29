@@ -107,7 +107,8 @@ parked group copies nothing at any L.
 
 ## What the host holds
 
-Its directory descriptor (which is also its lock) and each loop's open segments. A group holds a
+Its directory descriptor (which is also its lock) and each loop's turn log, one descriptor per data segment
+and per spare ([turn-log-pools.md](../mechanisms/turn-log-pools.md), "Descriptors"). A group holds a
 table entry and no descriptor: its Store reaches the directory through its view, its owner lock
 is the host's, and its census and reclamation cursors probe names without opening the directory.
 `bench/idle_cost.cc` counts the process's descriptors with N groups open and idle, then closed.
