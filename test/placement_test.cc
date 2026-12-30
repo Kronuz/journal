@@ -304,13 +304,46 @@ void retention() {
 	check(!host->driver(0).recovered().damaged, "retention recycled the damaged segment");
 	check(host->status(50) == j::GroupStatus::bounded && host->bound(50) == bound, "the table still holds the group bounded");
 }
+// A lost group's table entry is stored by the open that finds it lost, so the id stays refused
+// once retention recycled the damaged segment that named it.
+void lost_retention() {
+	const j::TurnLogOptions options{64 * 1024, 1024, 1, 4, 4096};
+	const std::uint64_t group = 7, live = 1399;
+	fl::filesystem disk;
+	{
+		auto host = open(disk, 1, options);
+		host->create_group(group);
+		host->driver(0).stage({group, 1, j::TurnRecordKind::Checkpoint, std::string(3000, 'Q')});
+		commit(*host);
+		for (std::uint64_t g = 1000; g <= live; ++g) {
+			host->create_group(g);
+			host->driver_of(g).stage({g, 1, j::TurnRecordKind::Checkpoint, "filler-" + std::to_string(g) + std::string(900, 'f')});
+			if (g % 10 == 9) { commit(*host); }
+		}
+		commit(*host);
+	}
+	const auto segment = holder(disk, std::string(200, 'Q'));
+	check(!segment.empty(), "the group's record is on disk");
+	overwrite(disk, segment, 1024, std::string(disk.view("host/" + segment).size() - 1024, '\0'));
+	{
+		auto host = open(disk, 1, options);
+		check(host->status(group) == j::GroupStatus::lost, "the open finds the group lost");
+		check(host->status(live) != j::GroupStatus::lost, "the damage spares the last group");
+		std::uint64_t sequence = 1;
+		for (int turn = 0; turn < 400; ++turn) { host->driver_of(live).stage({live, ++sequence, j::TurnRecordKind::Batch, std::string(900, 'r')}); commit(*host); }
+	}
+	auto host = open(disk, 1, options);
+	check(!host->driver(0).recovered().damaged, "retention recycled the damaged segment");
+	check(host->status(group) == j::GroupStatus::lost, "the table still holds the group lost");
+	check(refused(*host, group), "the lost group stays refused");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	if (argc > 3) { shard = std::stoull(argv[2]); shards = std::stoull(argv[3]); }  // `remap SHARD SHARDS`
 	if (!shards || shard >= shards) { std::cerr << "invalid remap shard\n"; return 2; }
-	const std::vector<std::pair<std::string, void (*)()>> cases{{"map", map}, {"remap", remap}, {"repartition_lost", repartition_lost}, {"repartition_damaged", repartition_damaged}, {"retention", retention}, {"damaged_absent", damaged_absent}};
+	const std::vector<std::pair<std::string, void (*)()>> cases{{"map", map}, {"remap", remap}, {"repartition_lost", repartition_lost}, {"repartition_damaged", repartition_damaged}, {"retention", retention}, {"damaged_absent", damaged_absent}, {"lost_retention", lost_retention}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

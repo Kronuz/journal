@@ -55,7 +55,7 @@ MUTANTS = {
     "open-skips-mark": ('include/journal/host.h',
         '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }\n\t\tmark_lost(lost);',
         '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }',
-        'journal_placement_test', ['retention']),
+        'journal_placement_test', ['lost_retention']),
     # Artifact names that drop the group's id: two groups collide.
     "group-blind-names": ('include/journal/host_table.h',
         'inline std::string group_prefix(std::uint64_t group) { return "g" + hex(group, 16) + "-"; }',
@@ -95,7 +95,7 @@ MUTANTS = {
     "update-keeps-change": ('include/journal/host.h',
         '\t\t\tif (before) { entry = std::move(*before); } else { shard.erase(group); }\n\t\t\tthrow;',
         '\t\t\tthrow;',
-        'journal_host_test', ['failed_close']),
+        'journal_host_delete_test', ['refused']),
     # A failed close restores the group to open, not in doubt: a live recovery appends past a
     # close the disk may hold.
     "close-restores-open": ('include/journal/host.h',

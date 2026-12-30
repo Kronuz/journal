@@ -87,7 +87,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endforeach()
 	# Placement runs one entry per case, and remap's crash points in eight shards that together
 	# cut every durable step: each entry stays well inside its timeout under TSan.
-	foreach(c map repartition_lost repartition_damaged retention damaged_absent)
+	foreach(c map repartition_lost repartition_damaged retention damaged_absent lost_retention)
 		add_test(NAME journal_placement_${c} COMMAND journal_placement_test ${c})
 		set_tests_properties(journal_placement_${c} PROPERTIES TIMEOUT 600)
 	endforeach()
