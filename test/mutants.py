@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Applies one named mutant to the checkout, builds the test that must kill it, and runs it:
-# exit 0 when the test fails (killed), 1 when it passes (survived), 2 when it hangs past the time
-# limit (the harness fails: a hang proves nothing). It prints the run's whole output.
+# exit 1 when the test fails (killed), 0 when it passes (survived), 2 when it hangs past the time
+# limit (a hang proves nothing), 126 when the mutant does not apply or build. It prints the run's
+# whole output. test/mutants_apply_test.py checks that every mutant applies.
 # `mutants.py NAME [cmake flags]`.
 # `mutants.py --build NAME [cmake flags]` only builds it at .scratch/m-NAME/ and restores the
 # source: a fails-without job's --build, whose command runs that test plainly. A mutant whose path
@@ -34,10 +35,10 @@ MUTANTS = {
         "throw stalled(turns.waiting_groups());", "throw stalled({});",
         "journal_driver_test", ["entry_lost_wake"]),
     # The barrier resumes a waiter whose claim the cancel won: a second resume.
-    "wake-ignores-claim": ("include/journal/turn_driver.h",
-        "if (waiter->claim(detail::TurnWaiter::completed)) { waiter->home.post(waiter->handle); }",
-        "waiter->claim(detail::TurnWaiter::completed); waiter->home.post(waiter->handle);",
-        "journal_driver_test", ["cancel_races_barrier"]),
+    "wake-ignores-claim": ('include/journal/turn_driver.h',
+        'if (waiter->claim(outcome)) { waiter->home.post(waiter->handle); }',
+        'waiter->claim(outcome); waiter->home.post(waiter->handle);',
+        'journal_driver_test', ['cancel_races_barrier']),
     # The cancel callback unlinks on the requesting thread instead of hopping to the loop (TSan).
     "cancel-without-hop": ("include/journal/turn_driver.h",
         "waiter->home.post_call(&hop, waiter);", "hop(waiter);",
@@ -51,15 +52,15 @@ MUTANTS = {
         "\t\tmark_lost(lost);\n\t\thost_detail::replace_file", "\t\thost_detail::replace_file",
         "journal_placement_test", ["repartition_damaged"]),
     # An open that does not mark the lost ids: retention then forgets them.
-    "open-skips-mark": ("include/journal/host.h",
-        "\t\tfor (const auto& turns : drivers_) { lost.insert(turns->recovered().lost.begin(), turns->recovered().lost.end()); }\n\t\tmark_lost(lost);",
-        "\t\tfor (const auto& turns : drivers_) { lost.insert(turns->recovered().lost.begin(), turns->recovered().lost.end()); }",
-        "journal_placement_test", ["retention"]),
+    "open-skips-mark": ('include/journal/host.h',
+        '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }\n\t\tmark_lost(lost);',
+        '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }',
+        'journal_placement_test', ['retention']),
     # Artifact names that drop the group's id: two groups collide.
-    "group-blind-names": ("include/journal/host.h",
+    "group-blind-names": ('include/journal/host_table.h',
         'inline std::string group_prefix(std::uint64_t group) { return "g" + hex(group, 16) + "-"; }',
         'inline std::string group_prefix(std::uint64_t) { return "g-"; }',
-        "journal_host_test", ["reclaim_isolation"]),
+        'journal_host_test', ['reclaim_isolation']),
     # A group's census and reclamation list the directory instead of probing its names.
     "group-scans": ("include/journal/host.h",
         "\t\t\tstd::uint64_t incarnation, serial, high;\n",
@@ -72,32 +73,35 @@ MUTANTS = {
         "\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\trestore_checkpoint(entry->manifest, restore);\n",
         "journal_shared_store_test", ["reopen_judged"]),
     # A closed group recovered from its loop's log, not the table.
-    "reopen-from-log": ("include/journal/journal.h",
-        "\t\t\tif (!turns_->has_group(group_)) {\n\t\t\t\tif (turns_->holds(group_))",
-        "\t\t\tif (false) {\n\t\t\t\tif (turns_->holds(group_))",
-        "journal_host_test", ["closed_reopen"]),
+    "reopen-from-log": ('include/journal/journal.h',
+        '\t\t\tif (!turns_->has_group(group_) && !released) {',
+        '\t\t\tif (false) {',
+        'journal_host_test', ['closed_reopen']),
     # A group created again keeps its first incarnation's name space.
     "same-incarnation": ("include/journal/host.h",
         "entry = GroupEntry{entry.incarnation + 1, GroupState::open,", "entry = GroupEntry{1, GroupState::open,",
         "journal_host_test", ["recreate"]),
     # A damaged log keeps quiet about an open group it holds nothing of: create takes its id (F1).
-    "damaged-keeps-absent": ("include/journal/turn_log.h",
-        "if (damaged) { for (auto group : known.open)", "if (false) { for (auto group : known.open)",
-        "journal_placement_test", ["damaged_absent"]),
+    "damaged-keeps-absent": ('include/journal/turn_log.h',
+        '\tif (damaged) {\n\t\tfor (auto group : known.open) {',
+        '\tif (false) {\n\t\tfor (auto group : known.open) {',
+        'journal_placement_test', ['damaged_absent']),
     # The log forgets a closing group before its table write is durable (F2).
-    "close-forgets-first": ("include/journal/host.h",
-        "\t\tupdate(group, [&](GroupEntry& entry) {\n\t\t\tsettle_mark",
-        "\t\tdriver_of(group).forget(group);\n\t\tupdate(group, [&](GroupEntry& entry) {\n\t\t\tsettle_mark",
-        "journal_host_test", ["failed_close"]),
+    "close-forgets-first": ('include/journal/host.h',
+        '\t\t\tswapped = true;\n\t\t\tcommit(groups);',
+        '\t\t\tswapped = true;\n\t\t\tfor (const auto& record : records) { driver_of(record.group).forget(record.group, record.sequence + 1); }\n\t\t\tcommit(groups);',
+        'journal_host_test', ['failed_close']),
     # A failed table write keeps its change in memory (F4).
-    "update-keeps-change": ("include/journal/host.h",
-        "catch (...) { if (before) { entry = std::move(*before); } else { shard.erase(group); } throw; }", "catch (...) { throw; }",
-        "journal_host_test", ["failed_close"]),
+    "update-keeps-change": ('include/journal/host.h',
+        '\t\t\tif (before) { entry = std::move(*before); } else { shard.erase(group); }\n\t\t\tthrow;',
+        '\t\t\tthrow;',
+        'journal_host_test', ['failed_close']),
     # A failed close restores the group to open, not in doubt: a live recovery appends past a
     # close the disk may hold.
-    "close-restores-open": ("include/journal/host.h",
-        "} catch (...) { shards_[host_detail::slot(group)].at(group).in_doubt = true; throw; }", "} catch (...) { throw; }",
-        "journal_host_test", ["close_in_doubt"]),
+    "close-restores-open": ('include/journal/host.h',
+        '\t\t\t\tif (auto found = shard.find(record.group); found != shard.end()) { found->second.in_doubt = true; }\n',
+        '',
+        'journal_host_test', ['close_in_doubt']),
     # The Store whose close failed is not fenced: it appends past a close the disk may hold.
     "close-unfenced": ("include/journal/journal.h",
         "catch (...) { owner_->failed = true; throw; }\n\t\thold_.reset();", "catch (...) { throw; }\n\t\thold_.reset();",
@@ -107,9 +111,10 @@ MUTANTS = {
         "if (const auto* found = resident(group); found && found->in_doubt) {", "if (const auto* found = resident(group); found && false) {",
         "journal_host_test", ["close_in_doubt"]),
     # A second recovery on one host takes the table's stale checkpoint (F3).
-    "recover-twice-from-table": ("include/journal/journal.h",
-        "if (turns_->holds(group_)) { throw", "if (false) { throw",
-        "journal_host_test", ["second_recovery"]),
+    "recover-twice-from-table": ('include/journal/journal.h',
+        'const bool released = !turns_->has_group(group_) && turns_->holds(group_);',
+        'const bool released = false;',
+        'journal_host_test', ['second_recovery']),
     # journal-idle-groups: a parked (closed) group counted open, as D10 item 3 wrote it: any
     # damage then loses every parked group (review F3).
     "parked-as-open": ("include/journal/host.h",
@@ -122,9 +127,10 @@ MUTANTS = {
         "journal_host_test", ["idle_crash"]),
     # A create's first serial block, undurable until its first turn: an artifact named by it
     # leaks once a crash loses the create.
-    "create-with-block": ("include/journal/host.h",
-        "entry = GroupEntry{entry.incarnation + 1, GroupState::open, 0, 0, 0, {}, 0};", "entry = GroupEntry{entry.incarnation + 1, GroupState::open, 0, host_detail::serial_block, 0, {}, 0};",
-        "journal_host_test", ["recreate"]),
+    "create-with-block": ('include/journal/host.h',
+        'entry = GroupEntry{entry.incarnation + 1, GroupState::open, 0, 0, entry.base, {}, 0};',
+        'entry = GroupEntry{entry.incarnation + 1, GroupState::open, 0, host_detail::serial_block, entry.base, {}, 0};',
+        'journal_host_test', ['recreate']),
     # Park ignores the log: a parked group keeps its checkpoint live, so the log never shrinks.
     "park-keeps-log": ("include/journal/host.h",
         "{ driver_of(record.group).forget(record.group, record.sequence + 1); opened_", "{ opened_",
@@ -134,25 +140,25 @@ MUTANTS = {
         "} catch (const Corruption&) { read.damaged.push_back(node); }", "} catch (const Corruption&) { throw; }",
         "journal_host_test", ["table_damage"]),
     # A split node whose children cover it wins at open: the split's changes revert.
-    "split-keeps-parent": ("include/journal/host.h",
-        "\tif (!rest.empty() && covered(rest.first(split), 2 * node) && covered(rest.subspan(split), 2 * node + 1)) {",
-        "\tif (!stored && !rest.empty() && covered(rest.first(split), 2 * node) && covered(rest.subspan(split), 2 * node + 1)) {",
-        "journal_host_test", ["split_stale_node"]),
+    "split-keeps-parent": ('include/journal/host_table.h',
+        '\tif (!rest.empty() && covered(rest.first(split), 2 * node) && covered(rest.subspan(split), 2 * node + 1)) {',
+        '\tif (!stored && !rest.empty() && covered(rest.first(split), 2 * node) && covered(rest.subspan(split), 2 * node + 1)) {',
+        'journal_host_test', ['split_stale_node']),
     # A split node removed before its children are durable: a crash loses its entries.
-    "split-removes-early": ("include/journal/host.h",
-        "\t\tio_->sync_directory();\n\t\tfor (auto slot : slots) { orphans_[slot].clear(); }\n\t\tfor (auto shard : split) {",
-        "\t\tfor (auto slot : slots) { orphans_[slot].clear(); }\n\t\tfor (auto shard : split) {",
-        "journal_host_test", ["split_crash"]),
+    "split-removes-early": ('include/journal/host.h',
+        '\t\tio_->sync_directory();\n\t\tif (founding) { io_->flush_device(); }\n\t\tfor (auto slot : slots) { std::vector<std::uint64_t>().swap(orphans_[slot]); }',
+        '\t\tif (founding) { io_->flush_device(); }\n\t\tfor (auto slot : slots) { std::vector<std::uint64_t>().swap(orphans_[slot]); }',
+        'journal_host_test', ['split_crash']),
     # Review F1: a failed split's children are never removed: they cover their node at open
     # and shadow the slot's later commits, so an acknowledged create reads none.
     "no-orphans": ("include/journal/host.h",
         "\t\tremove_orphans(slots);\n", "",
         "journal_host_test", ["split_orphan"]),
     # Review F2: open deletes a slot's shards when one file is missing: their groups read none.
-    "missing-shard-stale": ("include/journal/host.h",
-        "\tif (rest.empty() || depth(node) == max_depth) { kept.push_back(node); missing.push_back(node); return; }\n\tresolve(rest.first(split), 2 * node, kept, stale, missing);\n\tresolve(rest.subspan(split), 2 * node + 1, kept, stale, missing);\n}",
-        "\tstale.insert(stale.end(), rest.begin(), rest.end());\n}",
-        "journal_host_test", ["missing_shard"]),
+    "missing-shard-stale": ('include/journal/host_table.h',
+        '\tif (rest.empty() || depth(node) == max_depth) { kept.push_back(node); missing.push_back(node); return; }\n\tresolve(rest.first(split), 2 * node, kept, stale, missing);\n\tresolve(rest.subspan(split), 2 * node + 1, kept, stale, missing);\n}',
+        '\tstale.insert(stale.end(), rest.begin(), rest.end());\n}',
+        'journal_host_test', ['missing_shard']),
     # Review F2: a slot's first commit splits its unstored root: a power cut then leaves children
     # that do not cover it, which open reads as a missing shard, so unacknowledged creates are lost.
     "split-unstored": ("include/journal/host.h",
@@ -164,9 +170,10 @@ MUTANTS = {
         "if (holding(group) || opened_[at].contains(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
         "journal_host_test", ["park_unheld"]),
     # Review F3: a closed or parked group keeps its opened_ entry: heap per closed group.
-    "close-keeps-opened": ("include/journal/host.h",
-        " opened_[loop(record.group)].erase(record.group); }", " }",
-        "journal_host_test", ["park_unheld"]),
+    "close-keeps-opened": ('include/journal/host.h',
+        ' opened_[loop(record.group)].erase(record.group); founding_',
+        ' founding_',
+        'journal_host_test', ['park_unheld']),
     # Review F3: park takes a group whose consumer has it open by its sealer (strata's index).
     "park-ignores-sealer": ("include/journal/host.h",
         "if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
@@ -240,10 +247,13 @@ MUTANTS = {
         "journal_journal_test", ["checkpoint_corruption"]),
     # The table commit after the open record: a cut between them reopens past the damage with no
     # bound stored (rule 5).
-    "open-record-before-table": ("include/journal/turn_log.h",
-        "\t\tif (known.settle) { known.settle(recovered); }\n\t\tepoch_ = recovered.epoch; turn_ = recovered.last_turn;\n\t\tfor (const auto& [group, records] : recovered.groups) { if (!records.empty()) { sequences_[group] = records.back().sequence; } }\n\t\tfor (const auto& [group, bound] : known.bound) {\n\t\t\tif (!recovered.lost.contains(group)) { auto& last = sequences_[group]; last = std::max(last, bound); }\n\t\t}\n\t\tfor (auto group : recovered.lost) { lost_.insert(group); }\n\t\tnext_segment_ = highest_segment_ + 1;\n\t\tbegin_segment();\n\t\tdata_segments_.insert(segment_);\n\t\twrite([&](turn_log_detail::Emitter& emitter) { emitter.record(turn_log_detail::view(turn_log_detail::header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n",
-        "\t\tepoch_ = recovered.epoch; turn_ = recovered.last_turn;\n\t\tfor (const auto& [group, records] : recovered.groups) { if (!records.empty()) { sequences_[group] = records.back().sequence; } }\n\t\tfor (const auto& [group, bound] : known.bound) {\n\t\t\tif (!recovered.lost.contains(group)) { auto& last = sequences_[group]; last = std::max(last, bound); }\n\t\t}\n\t\tfor (auto group : recovered.lost) { lost_.insert(group); }\n\t\tnext_segment_ = highest_segment_ + 1;\n\t\tbegin_segment();\n\t\tdata_segments_.insert(segment_);\n\t\twrite([&](turn_log_detail::Emitter& emitter) { emitter.record(turn_log_detail::view(turn_log_detail::header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n\t\tif (known.settle) { known.settle(recovered); }\n",
-        "journal_lost_bound_test", ["first_open"]),
+    "open-record-before-table": ([('include/journal/turn_log.h',
+        '\t\tif (known.settle) { known.settle(recovered); }\n\t\tepoch_ = recovered.epoch;',
+        '\t\tepoch_ = recovered.epoch;'),
+        ('include/journal/turn_log.h',
+        'header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n\t}\n',
+        'header(turn_log_detail::open_record, turn_, 0, 0)), {}, 0, 0); });\n\t\tif (known.settle) { known.settle(recovered); }\n\t}\n')], None, None,
+        'journal_lost_bound_test', ['first_open']),
     # Store::found stages the empty first record at once, as create does: a cut before the
     # publication's turn reopens the group stored with no checkpoint.
     "found-stages-first": ("include/journal/journal.h",
@@ -375,10 +385,13 @@ MUTANTS = {
         ("include/journal/journal.h", "\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart", "\t\t\tadmit(std::as_const(frontier_));\n\t\t\tdetail::sync_data_file(io_, *data_);\n\t\t\t// A process restart")], None, None,
         "journal_host_test", ["compat_admit"]),
     # A2: a closed group is reopened in the table before its record is admitted.
-    "shared-admit-after-reopen": ([("include/journal/journal.h",
-        "\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));\n\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n",
-        "\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(host_->entry(group_)->manifest)));\n")], None, None,
-        "journal_host_test", ["compat_shared_admit"]),
+    "shared-admit-after-reopen": ([('include/journal/journal.h',
+        '\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(entry->manifest)));\n',
+        '\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\tadmit(std::as_const(frontier_ = decode_manifest(entry->manifest)));\n'),
+        ('include/journal/journal.h',
+        "\t\t\t\tif (status == GroupStatus::closed) { host_->reopen_group(group_); }\n\t\t\t\t// The table's record",
+        "\t\t\t\t// The table's record")], None, None,
+        'journal_host_test', ['compat_shared_admit']),
     # A2: a sealed header past a torn batch counts as damage whatever its version.
     "later-header-unjudged": ("include/journal/journal.h",
         "if (header_verifies(seal, at + i, header)) { judge(batch_format, header); return true; }", "if (header_verifies(seal, at + i, header)) { return true; }",
@@ -426,7 +439,8 @@ def build(name, flags):
     texts = dict(originals)
     for path, old, new in edits:
         if texts[path].count(old) != 1:
-            sys.exit(f"mutant {name}: the original text occurs {texts[path].count(old)} times in {path}")
+            print(f"mutant {name}: the original text occurs {texts[path].count(old)} times in {path}")
+            raise SystemExit(126)
         texts[path] = texts[path].replace(old, new)
     out = f".scratch/m-{name}"
     os.makedirs(".scratch", exist_ok=True)
@@ -434,8 +448,11 @@ def build(name, flags):
         for path, text in texts.items():
             open(path, "w").write(text)
         with open(out + ".log", "w") as log:
-            subprocess.run(["cmake", "-S", ".", "-B", out, "-DCMAKE_BUILD_TYPE=Debug", *flags], check=True, stdout=log, stderr=log)
-            subprocess.run(["cmake", "--build", out, "--target", target, "-j4"], check=True, stdout=log, stderr=log)
+            for step in (["cmake", "-S", ".", "-B", out, "-DCMAKE_BUILD_TYPE=Debug", *flags],
+                         ["cmake", "--build", out, "--target", target, "-j4"]):
+                if subprocess.run(step, stdout=log, stderr=log).returncode:
+                    print(f"mutant {name}: build failed, see {out}.log")
+                    raise SystemExit(126)
     finally:
         for path, text in originals.items():
             open(path, "w").write(text)
@@ -456,6 +473,7 @@ def main():
     print(result.stdout, result.stderr, sep="\n")
     killed = result.returncode != 0
     print("KILLED" if killed else "SURVIVED")
-    return 0 if killed else 1
+    return 1 if killed else 0
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

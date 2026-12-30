@@ -1,7 +1,8 @@
 #!/bin/sh
 # Applies one guard's mutant to this checkout: `sh test/turn_seal_mutants.sh NAME`. Fails unless
 # the guarded text occurs exactly once, so a stale mutant never passes as killed. A guard becomes
-# `if (false) {`; a statement mutant replaces its text with `new`.
+# `if (false) {`; a statement mutant replaces its text with `new`. `--check NAME` only verifies the
+# text, writing nothing; `--list` prints the names.
 #   sequence  TurnDriver drops the sealed record's sequence check (A2)
 #   covers    TurnLog drops the checkpoint guard (A7)
 #   close-behind      Host::close_group drops its acknowledged-record guard (journal-host-guards A1)
@@ -23,6 +24,9 @@
 #   drop-recycled     the driver frees a sealed payload instead of handing it back (journal-turn-buffers A6)
 #   header-crc        RecordReader skips a block header's streamed CRC check (journal-turn-buffers A3)
 set -eu
+check=
+if [ "$1" = --list ]; then sed -n 's/^\t\([a-z-]*\) ) .*/\1/p;s/^\t\([a-z-]*\)) .*/\1/p' "$0"; exit 0; fi
+if [ "$1" = --check ]; then check=1; shift; fi
 new='if (false) {'
 case "$1" in
 	sequence) file=include/journal/turn_driver.h; old='if (record->sequence != staged + 1) {' ;;
@@ -47,13 +51,14 @@ case "$1" in
 	header-crc) file=include/journal/framing.h; old='if (checksum.value() != peek32(std::string_view(stored, 4))) {' ;;
 	*) echo "unknown mutant: $1" >&2; exit 2 ;;
 esac
-git checkout -- "$file" 2>/dev/null || true
-python3 - "$file" "$old" "$new" <<'PY'
+[ -n "$check" ] || git checkout -- "$file" 2>/dev/null || true
+python3 - "$file" "$old" "$new" "$check" <<'PY'
 import sys
-path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+path, old, new, check = sys.argv[1:5]
 text = open(path).read()
 if text.count(old) != 1:
     sys.exit(f"mutant: the guarded text occurs {text.count(old)} times in {path}")
-open(path, "w").write(text.replace(old, new))
+if not check:
+    open(path, "w").write(text.replace(old, new))
 PY
 echo "mutant $1 applied to $file"

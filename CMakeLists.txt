@@ -27,6 +27,12 @@ add_library(journal::journal ALIAS journal)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	enable_testing()
 	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.scratch")  # the tests' state
+	# Every seeded fault of test/*mutants* still applies (its search text matches the source once).
+	find_program(JOURNAL_PYTHON3 python3)
+	if(JOURNAL_PYTHON3)
+		add_test(NAME journal_mutants_apply COMMAND ${JOURNAL_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test/mutants_apply_test.py)
+		set_tests_properties(journal_mutants_apply PROPERTIES TIMEOUT 30)
+	endif()
 	# faultlab's faultfs, the crash model the power-loss tests and fuzzers run on; test-only. It
 	# reuses the completion target declared above.
 	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 0159c487785f4ae8938ec20125b32ebf4781ac90)
