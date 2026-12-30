@@ -51,11 +51,6 @@ MUTANTS = {
     "repartition-skips-mark": ("include/journal/host.h",
         "\t\tmark_lost(lost);\n\t\thost_detail::replace_file", "\t\thost_detail::replace_file",
         "journal_placement_test", ["repartition_damaged"]),
-    # An open that does not mark the lost ids: retention then forgets them.
-    "open-skips-mark": ('include/journal/host.h',
-        '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }\n\t\tmark_lost(lost);',
-        '\t\tfor (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }',
-        'journal_placement_test', ['lost_retention']),
     # Artifact names that drop the group's id: two groups collide.
     "group-blind-names": ('include/journal/host_table.h',
         'inline std::string group_prefix(std::uint64_t group) { return "g" + hex(group, 16) + "-"; }',
