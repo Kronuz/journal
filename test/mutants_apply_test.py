@@ -22,6 +22,7 @@ def load(name):
 
 def check(label, name, edits, problems):
     """edits: [(path, search, replace)], applied in order to the checkout's text."""
+    print(f"{label}: {name}")
     texts = {}
     for path, search, replace in edits:
         text = texts.setdefault(path, (ROOT / path).read_text())
@@ -47,6 +48,7 @@ def main():
     if not names:
         problems.append("test/turn_seal_mutants.sh: lists no mutants")
     for name in names:
+        print(f"test/turn_seal_mutants.sh: {name}")
         run = subprocess.run(["sh", str(script), "--check", name], capture_output=True, text=True, check=False, cwd=ROOT)
         if run.returncode:
             problems.append(f"test/turn_seal_mutants.sh: {name}: {(run.stdout + run.stderr).strip()}")
