@@ -337,13 +337,78 @@ void lost_retention() {
 	check(host->status(group) == j::GroupStatus::lost, "the table still holds the group lost");
 	check(refused(*host, group), "the lost group stays refused");
 }
+// Every loop of a multi-loop host stores its own lost ids: after each of four loops loses a group
+// and retention recycled the damaged segments, every lost id stays lost and refused through two
+// reopens.
+void multi_loop_lost() {
+	const std::uint32_t loops = 4;
+	const j::TurnLogOptions options{64 * 1024, 1024, 1, 4, 4096};
+	std::vector<std::uint64_t> victims(loops), live(loops);
+	for (std::uint32_t l = 0; l < loops; ++l) {
+		std::uint64_t g = 1;
+		while (hd::loop(hd::slot(g), loops) != l) { ++g; }
+		victims[l] = g;
+	}
+	fl::filesystem disk;
+	{
+		auto host = open(disk, loops, options);
+		for (std::uint32_t l = 0; l < loops; ++l) {
+			host->create_group(victims[l]);
+			host->driver_of(victims[l]).stage({victims[l], 1, j::TurnRecordKind::Checkpoint, std::string(3000, static_cast<char>('Q' + l))});
+		}
+		commit(*host);
+		for (std::uint64_t g = 200000; g < 201600; ++g) {
+			host->create_group(g);
+			host->driver_of(g).stage({g, 1, j::TurnRecordKind::Checkpoint, "filler-" + std::to_string(g) + std::string(900, 'f')});
+			live[host->loop(g)] = g;
+			if (g % 10 == 9) { commit(*host); }
+		}
+		commit(*host);
+	}
+	for (std::uint32_t l = 0; l < loops; ++l) {
+		const std::string bytes(200, static_cast<char>('Q' + l));
+		int zeroed = 0;
+		for (const auto& name : disk.list("host")) {
+			const auto view = disk.view("host/" + name);
+			if (!name.starts_with("l") || view.find(bytes) == std::string_view::npos) { continue; }
+			overwrite(disk, name, 1024, std::string(view.size() - 1024, '\0')); ++zeroed;
+		}
+		check(zeroed > 0, "the victim of loop " + std::to_string(l) + " is on disk");
+	}
+	std::set<std::uint64_t> lost;
+	{
+		auto host = open(disk, loops, options);
+		for (std::uint32_t l = 0; l < loops; ++l) {
+			check(host->status(victims[l]) == j::GroupStatus::lost, "the open finds the victim of loop " + std::to_string(l) + " lost");
+			check(host->status(live[l]) != j::GroupStatus::lost, "the damage spares the last group of loop " + std::to_string(l));
+			for (auto id : host->driver(l).recovered().lost) { if (host->status(id) == j::GroupStatus::lost) { lost.insert(id); } }
+		}
+		for (std::uint32_t l = 0; l < loops; ++l) {
+			check(std::count_if(lost.begin(), lost.end(), [&](auto id) { return host->loop(id) == l; }) > 0, "loop " + std::to_string(l) + " lost a group");
+		}
+		std::uint64_t sequence = 1;
+		for (int turn = 0; turn < 400; ++turn) {
+			++sequence;
+			for (std::uint32_t l = 0; l < loops; ++l) { host->driver_of(live[l]).stage({live[l], sequence, j::TurnRecordKind::Batch, std::string(900, 'r')}); }
+			commit(*host);
+		}
+	}
+	for (int restart = 0; restart < 2; ++restart) {
+		auto host = open(disk, loops, options);
+		for (std::uint32_t l = 0; l < loops; ++l) { check(!host->driver(l).recovered().damaged, "retention recycled the damaged segment of loop " + std::to_string(l)); }
+		for (auto id : lost) {
+			check(host->status(id) == j::GroupStatus::lost, "group " + std::to_string(id) + " on loop " + std::to_string(host->loop(id)) + " stays lost at restart " + std::to_string(restart));
+			check(refused(*host, id), "group " + std::to_string(id) + " stays refused at restart " + std::to_string(restart));
+		}
+	}
+}
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	if (argc > 3) { shard = std::stoull(argv[2]); shards = std::stoull(argv[3]); }  // `remap SHARD SHARDS`
 	if (!shards || shard >= shards) { std::cerr << "invalid remap shard\n"; return 2; }
-	const std::vector<std::pair<std::string, void (*)()>> cases{{"map", map}, {"remap", remap}, {"repartition_lost", repartition_lost}, {"repartition_damaged", repartition_damaged}, {"retention", retention}, {"damaged_absent", damaged_absent}, {"lost_retention", lost_retention}};
+	const std::vector<std::pair<std::string, void (*)()>> cases{{"map", map}, {"remap", remap}, {"repartition_lost", repartition_lost}, {"repartition_damaged", repartition_damaged}, {"retention", retention}, {"damaged_absent", damaged_absent}, {"lost_retention", lost_retention}, {"multi_loop_lost", multi_loop_lost}};
 	for (const auto& [name, run] : cases) {
 		if (!only.empty() && only != name) { continue; }
 		try { run(); } catch (const std::exception& error) { check(false, name + ": " + error.what()); }

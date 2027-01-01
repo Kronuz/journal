@@ -56,6 +56,11 @@ MUTANTS = {
         "\t\tfor (auto id : mark_bounds(bounded)) { lost.erase(id); }\n\t\tmark_lost(lost);\n\t}",
         "\t\tfor (auto id : mark_bounds(bounded)) { lost.erase(id); }\n\t}",
         "journal_placement_test", ["lost_retention"]),
+    # A multi-loop open that marks no lost id of its last loop: a one-loop host still marks all.
+    "settle-skips-last-loop": ("include/journal/host.h",
+        "\t\tfor (auto id : mark_bounds(bounded)) { lost.erase(id); }\n\t\tmark_lost(lost);\n\t}",
+        "\t\tfor (auto id : mark_bounds(bounded)) { lost.erase(id); }\n\t\tstd::erase_if(lost, [&](std::uint64_t id) { return loops_ > 1 && loop(id) == loops_ - 1; });\n\t\tmark_lost(lost);\n\t}",
+        "journal_placement_test", ["multi_loop_lost"]),
     # Artifact names that drop the group's id: two groups collide.
     "group-blind-names": ('include/journal/host_table.h',
         'inline std::string group_prefix(std::uint64_t group) { return "g" + hex(group, 16) + "-"; }',
