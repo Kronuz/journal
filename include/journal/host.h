@@ -714,15 +714,14 @@ private:
 		opened_.resize(loops_); released_.resize(loops_); dirty_.resize(loops_); closes_.resize(loops_);
 		for (std::uint32_t loop = 0; loop < loops_; ++loop) { drivers_[loop]->start(groups[loop]); }
 		started_ = true;
-		// A bounded group's table entry stores its bound before anything serves, so the bound
-		// outlives the damage; the log then keeps its records after the bound, and it is not lost.
-		std::set<std::uint64_t> lost; std::map<std::uint64_t, std::uint64_t> bounded;
+		// settle_damage marked the lost ids and stored each bound before its driver wrote; the log
+		// now keeps a bounded group's records after the bound, and a bound a kept checkpoint
+		// supersedes is cleared.
+		std::map<std::uint64_t, std::uint64_t> bounded;
 		for (const auto& turns : drivers_) {
-			lost.insert(turns->recovered().lost.begin(), turns->recovered().lost.end());
 			for (const auto& [id, found] : turns->recovered().bounded) { bounded[id] = found.bound; }
 		}
-		for (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); lost.erase(id); }
-		mark_lost(lost);
+		for (auto id : mark_bounds(bounded)) { driver_of(id).keep(id); }
 		// The log's groups of a damaged shard are lost with it: their incarnation and serials, which
 		// name their artifacts, are unknown.
 		for (auto& turns : drivers_) {
@@ -794,8 +793,8 @@ private:
 	}
 	// A log's verdict, durable before its driver writes the open record (TurnLogGroups::settle):
 	// the new epoch makes the damaged one an earlier epoch, past whose kept turn a lost write no
-	// longer shows (rule 5). The table stores each bounded group's bound and marks the lost ids;
-	// the open's pass once every driver runs finds them stored.
+	// longer shows (rule 5). The table stores each bounded group's bound and marks the lost ids:
+	// the one mark of the open's path.
 	void settle_damage(const TurnRecovery& recovered) {
 		std::set<std::uint64_t> lost = recovered.lost; std::map<std::uint64_t, std::uint64_t> bounded;
 		for (const auto& [id, found] : recovered.bounded) { bounded[id] = found.bound; }
