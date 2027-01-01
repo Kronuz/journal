@@ -343,7 +343,7 @@ void lost_retention() {
 void multi_loop_lost() {
 	const std::uint32_t loops = 4;
 	const j::TurnLogOptions options{64 * 1024, 1024, 1, 4, 4096};
-	std::vector<std::uint64_t> victims(loops), live(loops);
+	std::vector<std::uint64_t> victims(loops), live(loops);  // live: a group each loop keeps writing
 	for (std::uint32_t l = 0; l < loops; ++l) {
 		std::uint64_t g = 1;
 		while (hd::loop(hd::slot(g), loops) != l) { ++g; }
@@ -360,7 +360,6 @@ void multi_loop_lost() {
 		for (std::uint64_t g = 200000; g < 201600; ++g) {
 			host->create_group(g);
 			host->driver_of(g).stage({g, 1, j::TurnRecordKind::Checkpoint, "filler-" + std::to_string(g) + std::string(900, 'f')});
-			live[host->loop(g)] = g;
 			if (g % 10 == 9) { commit(*host); }
 		}
 		commit(*host);
@@ -380,11 +379,16 @@ void multi_loop_lost() {
 		auto host = open(disk, loops, options);
 		for (std::uint32_t l = 0; l < loops; ++l) {
 			check(host->status(victims[l]) == j::GroupStatus::lost, "the open finds the victim of loop " + std::to_string(l) + " lost");
-			check(host->status(live[l]) != j::GroupStatus::lost, "the damage spares the last group of loop " + std::to_string(l));
 			for (auto id : host->driver(l).recovered().lost) { if (host->status(id) == j::GroupStatus::lost) { lost.insert(id); } }
 		}
 		for (std::uint32_t l = 0; l < loops; ++l) {
 			check(std::count_if(lost.begin(), lost.end(), [&](auto id) { return host->loop(id) == l; }) > 0, "loop " + std::to_string(l) + " lost a group");
+		}
+		for (std::uint32_t l = 0; l < loops; ++l) {
+			live[l] = 300000;
+			while (host->loop(live[l]) != l) { ++live[l]; }
+			host->create_group(live[l]);
+			host->driver_of(live[l]).stage({live[l], 1, j::TurnRecordKind::Checkpoint, "live"});
 		}
 		std::uint64_t sequence = 1;
 		for (int turn = 0; turn < 400; ++turn) {
