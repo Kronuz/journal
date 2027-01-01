@@ -41,7 +41,7 @@ recovery hands the host its verdict before the log writes the open record (`Turn
 the host commits every bounded group's bound (`mark_bounds`) and marks the lost ids (`mark_lost`),
 and only then does that log write its new epoch's open record. Once every driver runs, the open
 keeps the bounded groups in the log (`TurnDriver::keep`), so their records after the bound are live
-again and the group continues after them; its second pass finds the verdict stored. Each log is
+again and the group continues after them; the host marks nothing again. Each log is
 read once. A re-partition stores the bounds before its layout commit and starts each bounded group
 in the new log after its bound (`TurnLog::keep`).
 
