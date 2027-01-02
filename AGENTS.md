@@ -37,6 +37,9 @@ docs/             MEASUREMENTS.md; design/host-layout.md.
 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
+`test/mutants.py NAME` exits 0 only when the mutant is killed (1 survived, 2 hung, 126 did not
+apply); `--all` runs every entry. [test/README.md](test/README.md) has the contract.
+
 The power-loss and shared-store tests allow up to 600 s; macOS makes a full flush per
 turn. The fuzzer needs Clang: configure with `-DJOURNAL_FUZZ=ON` and run
 `build/journal_fuzz`. CTest's fixtures create the build's own `.scratch/`, so a fresh

@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-# Applies one named mutant to the checkout, builds the test that must kill it, and runs it:
-# exit 1 when the test fails (killed), 0 when it passes (survived), 2 when it hangs past the time
-# limit (a hang proves nothing), 126 when the mutant does not apply or build. It prints the run's
-# whole output. test/mutants_apply_test.py checks that every mutant applies.
+# Applies one named mutant to the checkout, builds the test that must kill it, runs it, and exits
+# with the verdict: 0 when the test fails (the mutant is killed), 1 when it passes (the mutant
+# survived), 2 when it hangs past the time limit (a hang proves nothing), 126 when the mutant does
+# not apply or build. A survivor is a failure, so a job running this reads the exit directly. It
+# prints the run's whole output. test/mutants_apply_test.py checks that every mutant applies.
 # `mutants.py NAME [cmake flags]`.
+# `mutants.py --all [cmake flags]` runs every mutant in turn at one build directory, prints a line
+# each (applied, then KILLED or SURVIVED), and exits 0 only when every one is killed (otherwise the
+# worst verdict: 126, then 2, then 1).
+# `mutants.py --harmless [cmake flags]` runs a control that changes a comment only, so it must
+# survive: exit 1 proves the harness reports a survivor.
 # `mutants.py --build NAME [cmake flags]` only builds it at .scratch/m-NAME/ and restores the
 # source: a fails-without job's --build, whose command runs that test plainly. A mutant whose path
 # is a list applies each (path, old, new) in it.
@@ -437,48 +443,81 @@ MUTANTS = {
         "journal_host_test", ["host_outlives"]),
 }
 
-def build(name, flags):
-    path, old, new, target, args = MUTANTS[name]
+# The control: a comment changed, nothing else, so its test passes and the mutant survives.
+HARMLESS = ("include/journal/blocking.h",
+    "scheduler.drive([&] { return result.finished || !turns.idle(); });",
+    "scheduler.drive([&] { return result.finished || !turns.idle(); });  // a harmless note",
+    "journal_driver_test", ["entry_live_token"])
+
+class Unbuilt(Exception):
+    pass
+
+def build(name, flags, out=None):
+    path, old, new, target, args = MUTANTS[name] if name != "harmless" else HARMLESS
     edits = path if isinstance(path, list) else [(path, old, new)]
     originals = {path: open(path).read() for path, _, _ in edits}
     texts = dict(originals)
     for path, old, new in edits:
         if texts[path].count(old) != 1:
-            print(f"mutant {name}: the original text occurs {texts[path].count(old)} times in {path}")
-            raise SystemExit(126)
+            raise Unbuilt(f"mutant {name}: the original text occurs {texts[path].count(old)} times in {path}")
         texts[path] = texts[path].replace(old, new)
-    out = f".scratch/m-{name}"
+    shared = out is not None
+    out = out or f".scratch/m-{name}"
     os.makedirs(".scratch", exist_ok=True)
     try:
         for path, text in texts.items():
             open(path, "w").write(text)
-        with open(out + ".log", "w") as log:
+        with open(out + ".log", "a" if shared else "w") as log:
             for step in (["cmake", "-S", ".", "-B", out, "-DCMAKE_BUILD_TYPE=Debug", *flags],
                          ["cmake", "--build", out, "--target", target, "-j4"]):
                 if subprocess.run(step, stdout=log, stderr=log).returncode:
-                    print(f"mutant {name}: build failed, see {out}.log")
-                    raise SystemExit(126)
+                    raise Unbuilt(f"mutant {name}: build failed, see {out}.log")
     finally:
         for path, text in originals.items():
             open(path, "w").write(text)
     return [f"{out}/{target}", *args]
 
-def main():
-    if sys.argv[1] == "--build":
-        print(" ".join(build(sys.argv[2], sys.argv[3:]))); return 0
-    command = build(sys.argv[1], sys.argv[2:])
+def run(name, flags, out=None):
+    """Applies and runs one mutant: (verdict, output). Verdicts are the exit codes."""
+    try:
+        command = build(name, flags, out)
+    except Unbuilt as failure:
+        return 126, str(failure)
     try:
         result = subprocess.run(command, timeout=180, capture_output=True, text=True, errors="replace")
     except subprocess.TimeoutExpired as hang:
-        for stream in (hang.stdout, hang.stderr):
-            if stream:
-                print(stream if isinstance(stream, str) else stream.decode(errors="replace"))
-        print("TIMED OUT: the test hangs past 180 s; the harness fails, the mutant is not killed")
-        return 2
-    print(result.stdout, result.stderr, sep="\n")
-    killed = result.returncode != 0
-    print("KILLED" if killed else "SURVIVED")
-    return 1 if killed else 0
+        streams = [s if isinstance(s, str) else s.decode(errors="replace") for s in (hang.stdout, hang.stderr) if s]
+        return 2, "\n".join(streams + ["TIMED OUT: the test hangs past 180 s; the harness fails, the mutant is not killed"])
+    output = "\n".join(["", result.stdout, result.stderr])
+    return (0, output + "\nKILLED") if result.returncode else (1, output + "\nSURVIVED")
+
+def run_all(flags):
+    worst = 0
+    severity = {0: 0, 1: 1, 2: 2, 126: 3}
+    for name in MUTANTS:
+        code, output = run(name, flags, ".scratch/m-all")
+        label = {0: "applied, KILLED", 1: "applied, SURVIVED", 2: "applied, HUNG", 126: "NOT APPLIED or BUILT"}[code]
+        print(f"{name}: {label}", flush=True)
+        if code:
+            print(output, flush=True)
+        if severity[code] > severity[worst]:
+            worst = code
+    print("every mutant killed" if not worst else f"not every mutant killed (exit {worst})")
+    return worst
+
+def main():
+    if sys.argv[1] == "--build":
+        try:
+            print(" ".join(build(sys.argv[2], sys.argv[3:])))
+        except Unbuilt as failure:
+            print(failure)
+            return 126
+        return 0
+    if sys.argv[1] == "--all":
+        return run_all(sys.argv[2:])
+    code, output = run("harmless" if sys.argv[1] == "--harmless" else sys.argv[1], sys.argv[2:])
+    print(output)
+    return code
 
 if __name__ == "__main__":
     sys.exit(main())
