@@ -16,6 +16,8 @@ runs it, restores the source and exits with the verdict:
 | 126 | the mutant did not apply (its search text no longer occurs once) or did not build |
 
 So a job that runs `mutants.py NAME` passes only when the mutant is killed.
+The one exception to the hang row is a mutant in `HANG_KILLS` (`entry-waits-without-deadline`), whose
+defect is a hang: its test waits forever at it, so a hang past 30 s is a kill.
 
 - `mutants.py --all` runs every mutant in turn at `.scratch/m-all`, prints `NAME: applied, KILLED`
   (or `SURVIVED`, `HUNG`, `NOT APPLIED or BUILT`, with the run's output) for each, and exits 0

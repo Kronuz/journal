@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Applies one named mutant to the checkout, builds the test that must kill it, runs it, and exits
 # with the verdict: 0 when the test fails (the mutant is killed), 1 when it passes (the mutant
-# survived), 2 when it hangs past the time limit (a hang proves nothing), 126 when the mutant does
+# survived), 2 when it hangs past the time limit (a hang proves nothing, except at a mutant listed
+# in HANG_KILLS, whose defect is a hang: that one is killed), 126 when the mutant does
 # not apply or build. A survivor is a failure, so a job running this reads the exit directly. It
 # prints the run's whole output. test/mutants_apply_test.py checks that every mutant applies.
 # `mutants.py NAME [cmake flags]`.
@@ -52,7 +53,7 @@ MUTANTS = {
     # The table's lost ids never reach the logs: a lost id appends again once the damage is gone.
     "remap-forget": ("include/journal/host.h",
         "if (entry.state == GroupState::lost) { loop.lost.insert(id); continue; }", "if (false) { loop.lost.insert(id); continue; }",
-        "journal_placement_test", ["repartition_lost"]),
+        "journal_placement_test", ["lost_retention"]),
     # A re-partition that does not mark recovery's lost ids before it writes the new generation.
     "repartition-skips-mark": ("include/journal/host.h",
         "\t\tmark_lost(lost);\n\t\thost_detail::replace_file", "\t\thost_detail::replace_file",
@@ -174,7 +175,7 @@ MUTANTS = {
     # that do not cover it, which open reads as a missing shard, so unacknowledged creates are lost.
     "split-unstored": ("include/journal/host.h",
         "if (stored(shard)) { host_detail::partition(", "if (true) { host_detail::partition(",
-        "journal_host_test", ["first_split_crash"]),
+        "journal_host_test", ["missing_shard"]),
     # Review F3: park skips the groups a consumer created or attached without a hold (strata's).
     "park-skips-opened": ("include/journal/host.h",
         "if (holding(group) || turns.staged(group) || turns.sealed(group) || closes_[at].contains(group)) { continue; }",
@@ -449,6 +450,10 @@ HARMLESS = ("include/journal/blocking.h",
     "scheduler.drive([&] { return result.finished || !turns.idle(); });  // a harmless note",
     "journal_driver_test", ["entry_live_token"])
 
+# Mutants whose defect is a hang: the test waits forever at them, so a hang past the limit (in
+# seconds) kills them. Every other hang proves nothing.
+HANG_KILLS = {"entry-waits-without-deadline": 30}
+
 class Unbuilt(Exception):
     pass
 
@@ -484,8 +489,10 @@ def run(name, flags, out=None):
     except Unbuilt as failure:
         return 126, str(failure)
     try:
-        result = subprocess.run(command, timeout=180, capture_output=True, text=True, errors="replace")
+        result = subprocess.run(command, timeout=HANG_KILLS.get(name, 180), capture_output=True, text=True, errors="replace")
     except subprocess.TimeoutExpired as hang:
+        if name in HANG_KILLS:
+            return 0, f"TIMED OUT after {HANG_KILLS[name]} s: this mutant's defect is a hang\nKILLED"
         streams = [s if isinstance(s, str) else s.decode(errors="replace") for s in (hang.stdout, hang.stderr) if s]
         return 2, "\n".join(streams + ["TIMED OUT: the test hangs past 180 s; the harness fails, the mutant is not killed"])
     output = "\n".join(["", result.stdout, result.stderr])
