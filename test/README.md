@@ -20,6 +20,7 @@ So a job that runs `mutants.py NAME` passes only when the mutant is killed.
 - `mutants.py --all` runs every mutant in turn at `.scratch/m-all`, prints `NAME: applied, KILLED`
   (or `SURVIVED`, `HUNG`, `NOT APPLIED or BUILT`, with the run's output) for each, and exits 0
   only when all are killed; otherwise it exits with the worst verdict (126, then 2, then 1).
+  `--all=I/N` runs the I-th of N interleaved shares (I from 0), for jobs that split the run.
 - `mutants.py --harmless` runs a control that changes a comment only: it must exit 1.
 - `mutants.py --build NAME` only builds the mutant at `.scratch/m-NAME/` and prints the test
   command, for a `--fails-without` job that runs that test plainly.

@@ -7,7 +7,7 @@
 # `mutants.py NAME [cmake flags]`.
 # `mutants.py --all [cmake flags]` runs every mutant in turn at one build directory, prints a line
 # each (applied, then KILLED or SURVIVED), and exits 0 only when every one is killed (otherwise the
-# worst verdict: 126, then 2, then 1).
+# worst verdict: 126, then 2, then 1). `--all=I/N` runs the I-th of N interleaved shares (I from 0).
 # `mutants.py --harmless [cmake flags]` runs a control that changes a comment only, so it must
 # survive: exit 1 proves the harness reports a survivor.
 # `mutants.py --build NAME [cmake flags]` only builds it at .scratch/m-NAME/ and restores the
@@ -491,10 +491,11 @@ def run(name, flags, out=None):
     output = "\n".join(["", result.stdout, result.stderr])
     return (0, output + "\nKILLED") if result.returncode else (1, output + "\nSURVIVED")
 
-def run_all(flags):
+def run_all(share, flags):
+    index, count = map(int, share.split("/")) if share else (0, 1)
     worst = 0
     severity = {0: 0, 1: 1, 2: 2, 126: 3}
-    for name in MUTANTS:
+    for name in list(MUTANTS)[index::count]:
         code, output = run(name, flags, ".scratch/m-all")
         label = {0: "applied, KILLED", 1: "applied, SURVIVED", 2: "applied, HUNG", 126: "NOT APPLIED or BUILT"}[code]
         print(f"{name}: {label}", flush=True)
@@ -513,8 +514,8 @@ def main():
             print(failure)
             return 126
         return 0
-    if sys.argv[1] == "--all":
-        return run_all(sys.argv[2:])
+    if sys.argv[1].split("=")[0] == "--all":
+        return run_all(sys.argv[1].partition("=")[2], sys.argv[2:])
     code, output = run("harmless" if sys.argv[1] == "--harmless" else sys.argv[1], sys.argv[2:])
     print(output)
     return code
