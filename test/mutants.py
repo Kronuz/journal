@@ -57,7 +57,7 @@ MUTANTS = {
     # A re-partition that does not mark recovery's lost ids before it writes the new generation.
     "repartition-skips-mark": ("include/journal/host.h",
         "\t\tmark_lost(lost);\n\t\thost_detail::replace_file", "\t\thost_detail::replace_file",
-        "journal_placement_test", ["repartition_damaged"]),
+        "journal_placement_test", ["damaged_absent"]),
     # An open that does not mark the lost ids: retention then forgets them.
     "open-skips-mark": ("include/journal/host.h",
         "\t\tfor (auto id : mark_bounds(bounded)) { lost.erase(id); }\n\t\tmark_lost(lost);\n\t}",

@@ -28,7 +28,7 @@
 // `repartition_damaged` and `retention` show the table alone keeps a damaged group's bound once
 // the damage is gone: after a 1->2 re-partition, after a re-partition that first sees the
 // damage, and after retention; `damaged_absent`, a group whose only records the damage took, is
-// lost or bounded rather than offered for create. `placement_test [case [shard shards]]`.
+// lost or bounded rather than offered for create, and stays lost through a 1->2 re-partition. `placement_test [case [shard shards]]`.
 #include "faultlab/faultfs.h"
 #include "journal/host.h"
 #include <algorithm>
@@ -247,6 +247,53 @@ void repartition_damaged() {
 	verify(*host, written, lost, bounded, 3, "a re-partition over fresh damage");
 }
 
+// The one loop's log holds `group`'s only record, in a segment `mode` then damages: 0 flips a
+// byte of the record, 1 zeroes the segment past its first block, 2 removes it.
+void damage_only_record(fl::filesystem& disk, const j::TurnLogOptions& options, std::uint64_t group, int mode, const std::string& at) {
+	{
+		auto host = open(disk, 1, options);
+		host->create_group(group);
+		host->driver(0).stage({group, 1, j::TurnRecordKind::Checkpoint, std::string(3000, 'Q')});
+		commit(*host);
+		for (std::uint64_t g = 1000; g < 1400; ++g) {
+			host->create_group(g);
+			host->driver_of(g).stage({g, 1, j::TurnRecordKind::Checkpoint, "filler-" + std::to_string(g) + std::string(900, 'f')});
+			if (g % 10 == 9) { commit(*host); }
+		}
+		commit(*host);
+	}
+	const auto segment = holder(disk, std::string(200, 'Q'));
+	check(!segment.empty(), "the group's record is on disk" + at);
+	const std::string bytes(disk.view("host/" + segment));
+	const auto record = bytes.find(std::string(200, 'Q'));
+	if (mode == 0) { const char flipped = static_cast<char>(bytes[record + 100] ^ 0x5a); overwrite(disk, segment, record + 100, std::string_view(&flipped, 1)); }
+	else if (mode == 1) { overwrite(disk, segment, 1024, std::string(bytes.size() - 1024, '\0')); }
+	else { auto io = host_io(disk); io->remove(segment); io->sync_directory(); }
+}
+
+// A group lost by damage that the first open after it sees only in a 1->2 re-partition: the new
+// generation holds no damage, so the lost mark the re-partition stores is all that keeps the id
+// lost through two restarts.
+void repartition_absent() {
+	const j::TurnLogOptions options{64 * 1024, 1024, 1, 4, 4096};
+	const std::uint64_t group = 7;
+	for (int mode = 1; mode < 3; ++mode) {
+		const auto at = " (mode " + std::to_string(mode) + ")";
+		fl::filesystem disk;
+		damage_only_record(disk, options, group, mode, at);
+		for (int restart = 0; restart < 3; ++restart) {
+			auto host = open(disk, 2, options);
+			check(host->generation() == 2, "the re-partition committed a new generation" + at);
+			for (std::uint32_t l = 0; l < 2; ++l) { check(!host->driver(l).recovered().damaged, "the new generation's logs hold no damage" + at); }
+			check(host->status(group) == j::GroupStatus::lost, "the re-partitioned group is lost at restart " + std::to_string(restart) + at);
+			check(refused(*host, group), "its loop refuses its id at restart " + std::to_string(restart) + at);
+			bool created = false;
+			try { host->create_group(group); created = true; } catch (const std::logic_error&) {}
+			check(!created, "create refuses it at restart " + std::to_string(restart) + at);
+		}
+	}
+}
+
 // A group whose only records a damaged log no longer holds is never offered for create: bounded
 // at its one record's sequence when a manifest names it (its checkpoint record's bytes flipped),
 // lost when none does (its segment zeroed past the first block, or the segment gone). It stays
@@ -257,25 +304,7 @@ void damaged_absent() {
 	for (int mode = 0; mode < 3; ++mode) {
 		const auto at = " (mode " + std::to_string(mode) + ")";
 		fl::filesystem disk;
-		{
-			auto host = open(disk, 1, options);
-			host->create_group(group);
-			host->driver(0).stage({group, 1, j::TurnRecordKind::Checkpoint, std::string(3000, 'Q')});
-			commit(*host);
-			for (std::uint64_t g = 1000; g < 1400; ++g) {
-				host->create_group(g);
-				host->driver_of(g).stage({g, 1, j::TurnRecordKind::Checkpoint, "filler-" + std::to_string(g) + std::string(900, 'f')});
-				if (g % 10 == 9) { commit(*host); }
-			}
-			commit(*host);
-		}
-		const auto segment = holder(disk, std::string(200, 'Q'));
-		check(!segment.empty(), "the group's record is on disk" + at);
-		const std::string bytes(disk.view("host/" + segment));
-		const auto record = bytes.find(std::string(200, 'Q'));
-		if (mode == 0) { const char flipped = static_cast<char>(bytes[record + 100] ^ 0x5a); overwrite(disk, segment, record + 100, std::string_view(&flipped, 1)); }
-		else if (mode == 1) { overwrite(disk, segment, 1024, std::string(bytes.size() - 1024, '\0')); }
-		else { auto io = host_io(disk); io->remove(segment); io->sync_directory(); }
+		damage_only_record(disk, options, group, mode, at);
 		for (int restart = 0; restart < 2; ++restart) {
 			auto host = open(disk, 1, options);
 			const bool bounded = mode == 0 && host->status(group) == j::GroupStatus::bounded && host->bound(group) == 1 && host->driver(0).records(group).empty();
@@ -285,6 +314,7 @@ void damaged_absent() {
 			check(!created, "create refuses it" + at);
 		}
 	}
+	repartition_absent();
 }
 
 // A bound stays once retention recycled the damaged segment.
